@@ -115,6 +115,7 @@ tauri_dev:
 	npx --prefix webclient tauri dev
 
 tauri_build_macos:
+	cd webclient && npm install
 	python3 src-tauri/scripts/prepare_resources.py
 	rm -rf src-tauri/target/release/bundle src-tauri/target/release/python
 	npx --prefix webclient tauri build --bundles dmg
