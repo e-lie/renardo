@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Renardo",
-  "version": "1.0.0-alpha.20",
   "identifier": "org.renardo.app",
   "build": {},
   "app": {

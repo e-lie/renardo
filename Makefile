@@ -16,7 +16,8 @@ publish_beta:
 		echo "$$NEW_VERSION" > $(VERSION_FILE) && \
 		awk '/"version":/{sub(/"version": "[^"]*"/, "\"version\": \"'$$NEW_VERSION'\"")}1' webclient/package.json > webclient/package.json.tmp && mv webclient/package.json.tmp webclient/package.json && \
 		awk '/^pkgver=/{sub(/pkgver=.*/, "pkgver='$$NEW_VERSION'")}1' packaging/archlinux/PKGBUILD > packaging/archlinux/PKGBUILD.tmp && mv packaging/archlinux/PKGBUILD.tmp packaging/archlinux/PKGBUILD && \
-		git add $(VERSION_FILE) webclient/package.json packaging/archlinux/PKGBUILD && \
+		python3 src-tauri/scripts/set_version.py "$$NEW_VERSION" && \
+		git add $(VERSION_FILE) webclient/package.json packaging/archlinux/PKGBUILD src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json && \
 		git commit -m "Bump version to $$NEW_VERSION" && \
 		git tag "v$$NEW_VERSION" && \
 		git push && \
@@ -40,6 +41,7 @@ install_archlinux:
 
 update_pkgbuild:
 	awk '/^pkgver=/{sub(/pkgver=.*/, "pkgver=$(CURRENT_VERSION)")}1' packaging/archlinux/PKGBUILD > packaging/archlinux/PKGBUILD.tmp && mv packaging/archlinux/PKGBUILD.tmp packaging/archlinux/PKGBUILD
+	python3 src-tauri/scripts/set_version.py "$(CURRENT_VERSION)"
 
 GITHUB_RELEASE_API := https://api.github.com/repos/$(GITHUB_REPO)/releases/tags/v$(CURRENT_VERSION)
 
