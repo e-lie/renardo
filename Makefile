@@ -94,7 +94,7 @@ install_macos:
 
 # Smoke test of the installed bundle, same checks as the CI
 smoke_test:
-	uv venv $(SMOKE_VENV)
+	uv venv --allow-existing $(SMOKE_VENV)
 	uv pip install --python $(SMOKE_VENV)/bin/python psutil
 	$(SMOKE_VENV)/bin/python tests/bundle_smoke.py $(or $(APP),$(APP_EXE))
 

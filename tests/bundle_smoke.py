@@ -5,7 +5,9 @@ Usage: bundle_smoke.py <path to the installed renardo executable>
 
 Launches the app, finds the uvicorn server it spawned, checks /health, the
 served front page and the 127.0.0.1 bind, then closes the app and checks that
-no server process (python, scsynth, sclang) is left. Requires psutil."""
+no server process (python, scsynth, sclang) is left. scsynth/sclang already
+running before the launch (a dev machine's own SuperCollider) are ignored
+during the shutdown check. Requires psutil."""
 
 import subprocess
 import sys
@@ -21,6 +23,22 @@ AUDIO_NAMES = ("scsynth", "sclang")
 
 def log(msg):
     print(f"smoke: {msg}", flush=True)
+
+
+def audio_pids():
+    """PIDs of the running scsynth/sclang, whoever started them."""
+    pids = set()
+    for proc in psutil.process_iter(["name"]):
+        if (proc.info["name"] or "").lower().split(".")[0] in AUDIO_NAMES:
+            pids.add(proc.pid)
+    return pids
+
+
+def log_preexisting_audio():
+    pids = audio_pids()
+    if pids:
+        log(f"ignoring audio processes already running before launch: {sorted(pids)}")
+    return pids
 
 
 def fail(msg):
@@ -91,6 +109,9 @@ def close_app(app):
 
 def main():
     exe = sys.argv[1]
+    # A dev machine may already run its own SuperCollider (IDE), only audio
+    # processes started by the app under test must be gone after close
+    preexisting_audio = log_preexisting_audio()
     log(f"launching {exe}")
     app = psutil.Process(subprocess.Popen([exe]).pid)
 
@@ -123,9 +144,8 @@ def main():
                     alive.append(f"{proc.name()} ({proc.pid})")
             except psutil.NoSuchProcess:
                 pass
-        for proc in psutil.process_iter(["name"]):
-            if (proc.info["name"] or "").lower().split(".")[0] in AUDIO_NAMES:
-                alive.append(f"{proc.info['name']} ({proc.pid})")
+        for pid in audio_pids() - preexisting_audio:
+            alive.append(f"audio process ({pid})")
         if not alive or time.time() > deadline:
             break
         time.sleep(0.5)
