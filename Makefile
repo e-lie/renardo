@@ -1,4 +1,4 @@
-.PHONY: tauri_run_deb_archlinux tauri_build format publish_beta download_artifacts update_pkgbuild logs install_archlinux install_macos uninstall_macos
+.PHONY: tauri_run_deb_archlinux tauri_build format publish_beta download_artifacts sync_versions logs install_archlinux install_macos uninstall_macos
 
 VERSION_FILE := VERSION
 CURRENT_VERSION := $(shell cat $(VERSION_FILE))
@@ -10,20 +10,14 @@ format:
 
 publish_beta:
 	@echo "Current version: $(CURRENT_VERSION)"
-	@python3 -c "import re; v='$(CURRENT_VERSION)'; m=re.match(r'^(.+?)(dev|a|alpha|b|beta|rc)(\d+)\$$',v); print(m.group(1)+m.group(2)+str(int(m.group(3))+1) if m else v+'.1')" > .new_version
-	@NEW_VERSION=$$(cat .new_version) && \
+	@NEW_VERSION=$$(python3 src-tauri/scripts/bump_version.py) && \
 		echo "New version: $$NEW_VERSION" && \
-		echo "$$NEW_VERSION" > $(VERSION_FILE) && \
-		awk '/"version":/{sub(/"version": "[^"]*"/, "\"version\": \"'$$NEW_VERSION'\"")}1' webclient/package.json > webclient/package.json.tmp && mv webclient/package.json.tmp webclient/package.json && \
-		awk '/^pkgver=/{sub(/pkgver=.*/, "pkgver='$$NEW_VERSION'")}1' packaging/archlinux/PKGBUILD > packaging/archlinux/PKGBUILD.tmp && mv packaging/archlinux/PKGBUILD.tmp packaging/archlinux/PKGBUILD && \
-		python3 src-tauri/scripts/set_version.py "$$NEW_VERSION" && \
-		git add $(VERSION_FILE) webclient/package.json packaging/archlinux/PKGBUILD src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json && \
+		git add $(VERSION_FILE) webclient/package.json packaging/archlinux/PKGBUILD src-tauri/Cargo.toml src-tauri/Cargo.lock && \
 		git commit -m "Bump version to $$NEW_VERSION" && \
 		git tag "v$$NEW_VERSION" && \
 		git push && \
 		git push origin "v$$NEW_VERSION" && \
-		gh release create "v$$NEW_VERSION" --prerelease --title "Renardo $$NEW_VERSION" --notes "Pre-release $$NEW_VERSION" && \
-		rm -f .new_version
+		gh release create "v$$NEW_VERSION" --prerelease --title "Renardo $$NEW_VERSION" --notes "Pre-release $$NEW_VERSION"
 	@echo "Published v$$(cat $(VERSION_FILE))"
 
 download_artifacts:
@@ -39,9 +33,8 @@ logs:
 install_archlinux:
 	cd packaging/archlinux && makepkg -si && find . ! -name 'PKGBUILD' -mindepth 1 -delete
 
-update_pkgbuild:
-	awk '/^pkgver=/{sub(/pkgver=.*/, "pkgver=$(CURRENT_VERSION)")}1' packaging/archlinux/PKGBUILD > packaging/archlinux/PKGBUILD.tmp && mv packaging/archlinux/PKGBUILD.tmp packaging/archlinux/PKGBUILD
-	python3 src-tauri/scripts/set_version.py "$(CURRENT_VERSION)"
+sync_versions:
+	python3 src-tauri/scripts/bump_version.py --set $(CURRENT_VERSION)
 
 GITHUB_RELEASE_API := https://api.github.com/repos/$(GITHUB_REPO)/releases/tags/v$(CURRENT_VERSION)
 
