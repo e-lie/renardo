@@ -22,6 +22,9 @@ class SampleCategory:
         """Load all audio samples from the category directory, using alphabetical order for indices."""
         audio_extensions = {'.wav', '.aif', '.aiff', '.mp3', '.flac', '.ogg'}
 
+        if not self.directory.is_dir():
+            return
+
         # Get all audio files and sort them alphabetically
         audio_files = sorted([
             f for f in self.directory.iterdir()
