@@ -6,7 +6,10 @@ import re
 from renardo.gatherer.sccode_management.scresource_bank import SCResourceBank
 from renardo.gatherer.sccode_management.sc_resource import SCInstrument, SCEffect
 from renardo.lib.music_resource import ResourceType
+from renardo.logger import get_logger
 from renardo.settings_manager import settings
+
+logger = get_logger("runtime.sccode_library")
 
 
 class SCResourceLibrary:
@@ -35,12 +38,13 @@ class SCResourceLibrary:
             if 'global_defaults' in local_scope:
                 self.global_defaults = local_scope['global_defaults']
         except Exception as e:
-            print(f"Error loading global configuration from {config_path}: {e}")
+            logger.warning(f"Error loading global configuration from {config_path}: {e}")
     
     def _load_banks(self):
         """Load all banks from the root directory."""
         if not self.root_directory.exists():
-            raise FileNotFoundError(f"Root directory not found: {self.root_directory}")
+            logger.debug(f"SC resource library root not found: {self.root_directory}")
+            return
         
         # Find all directories matching the pattern: digit_name
         bank_dirs = sorted(
@@ -55,7 +59,7 @@ class SCResourceLibrary:
                 bank = SCResourceBank(bank_dir)
                 self._banks[bank.index] = bank
             except ValueError as e:
-                print(f"Warning: Skipping invalid bank directory {bank_dir}: {e}")
+                logger.warning(f"Skipping invalid bank directory {bank_dir}: {e}")
     
     def get_bank(self, index: int) -> Optional[SCResourceBank]:
         """Get a synthdef bank by its index."""

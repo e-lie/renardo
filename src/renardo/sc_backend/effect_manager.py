@@ -21,6 +21,15 @@ class EffectManager(dict):
         return sorted(self.keys(), key=lambda effect: getattr(self[effect], attr))
 
     def new(self, sceffect:SCEffect):
+        previous = self.get(sceffect.shortname)
+        if previous is not None:
+            # Replace the previous effect without duplicating its keywords.
+            if previous.shortname in self.kw:
+                self.kw.remove(previous.shortname)
+            previous_order = self.order.get(previous.order)
+            if previous_order and previous.shortname in previous_order:
+                previous_order.remove(previous.shortname)
+
         self[sceffect.shortname] = sceffect
         sceffect.load_in_server_from_tempfile()
         order = sceffect.order
@@ -30,13 +39,19 @@ class EffectManager(dict):
             self.order[order] = [sceffect.shortname]
         # Store the main keywords together
         self.kw.append(sceffect.shortname)
-        # Store other sub-keys
-        for arg in sceffect.arguments:
-            if arg not in self.all_kw:
-                self.all_kw.append(arg)
-            # Store the default value
-            self.defaults[arg] = sceffect.arguments[arg]
+        self._rebuild_argument_index()
         return self[sceffect.shortname]
+
+    def _rebuild_argument_index(self):
+        """Recompute the sub-keywords and their defaults from the current effects."""
+        self.all_kw = []
+        self.defaults = {}
+        for shortname in self.keys():
+            for arg in self[shortname].arguments:
+                if arg not in self.all_kw:
+                    self.all_kw.append(arg)
+                self.defaults[arg] = self[shortname].arguments[arg]
+
 
     def kwargs(self):
         """ Returns the title keywords for each effect """

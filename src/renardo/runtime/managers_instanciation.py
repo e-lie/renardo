@@ -46,6 +46,9 @@ buffer_manager =  BufferManager(server=Server, sample_library=sample_pack_librar
 
 
 ensure_sccode_directories()
+builtin_scresource_library = SCResourceLibrary(
+    settings.get_path("BUILTIN_SCCODE_LIBRARY")
+)
 scresource_library = SCResourceLibrary(settings.get_path("SCCODE_LIBRARY"))
 
 ## reaper_backend_fresh — pas de resource library serveur, les ressources viennent du DAW
