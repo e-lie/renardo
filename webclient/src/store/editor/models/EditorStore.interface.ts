@@ -37,6 +37,7 @@ export interface EditorStoreGettersInterface {
     buffers: Readable<BufferInterface[]>
     settings: Readable<EditorSettingsInterface>
     startupBuffer: Readable<BufferInterface | null>
+    activeBuffer: () => BufferInterface | null
 
     // Editor-specific getters (functions)
     getEditor: (editorId: string) => Readable<EditorInstance | null>

@@ -61,7 +61,8 @@ export function useConsoleStore(): ConsoleStoreInterface {
         const consoleMessage: ConsoleMessageInterface = {
           id: wsMessage.id,
           timestamp: wsMessage.timestamp,
-          level: wsMessage.level as 'info' | 'warning' | 'error' | 'debug',
+          source: wsMessage.source,
+          level: wsMessage.level,
           message: `[${wsMessage.source}] ${wsMessage.message}`,
           metadata: wsMessage.metadata
         }

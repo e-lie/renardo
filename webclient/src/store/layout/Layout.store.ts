@@ -10,7 +10,7 @@ import type { PaneTabInterface } from '../../models/layout'
 // Initial state
 const initialState: LayoutStateInterface = {
   panes: new Map(),
-  paneTabConfigs: new Map([
+  paneTabConfigs: new Map<string, PaneTabInterface[]>([
     ['top-menu', [
       { id: 'tab-top-menu-1', title: 'Menu', componentType: 'TopMenu', componentId: 'menu-1', closable: true, active: true }
     ]],

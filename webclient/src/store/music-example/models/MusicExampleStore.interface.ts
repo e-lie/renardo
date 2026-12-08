@@ -1,5 +1,5 @@
 import type { Readable } from 'svelte/store'
-import type { MusicExampleFileInterface } from '@/models/music-example'
+import type { MusicExampleFileInterface } from '../../../models/music-example'
 
 export interface MusicExampleStoreActionsInterface {
   loadMusicExampleFiles: () => Promise<void>

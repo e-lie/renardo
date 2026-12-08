@@ -46,28 +46,29 @@
   }
 
   // Initialize with initial path, project folder, or home directory
+  async function initializeDirectory() {
+    // Use initialPath if provided
+    if (initialPath) {
+      loadDirectory(initialPath)
+      return
+    }
+
+    // Otherwise use home directory
+    try {
+      const response = await fetch('/api/file-explorer/home')
+      if (response.ok) {
+        const data = await response.json()
+        loadDirectory(data.path)
+      } else {
+        loadDirectory('/')
+      }
+    } catch (e) {
+      loadDirectory('/')
+    }
+  }
+
   $effect(() => {
     if (isOpen) {
-      async function initializeDirectory() {
-        // Use initialPath if provided
-        if (initialPath) {
-          loadDirectory(initialPath)
-          return
-        }
-
-        // Otherwise use home directory
-        try {
-          const response = await fetch('/api/file-explorer/home')
-          if (response.ok) {
-            const data = await response.json()
-            loadDirectory(data.path)
-          } else {
-            loadDirectory('/')
-          }
-        } catch (e) {
-          loadDirectory('/')
-        }
-      }
       initializeDirectory()
     }
   })

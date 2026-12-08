@@ -175,7 +175,7 @@
               </div>
             {:else}
               {#each $runtimeLogs as log}
-                <div class="mb-1 text-{log.level === 'error' ? 'error' : log.level === 'warn' ? 'warning' : 'info'}-500">
+                <div class="mb-1 text-{log.level === 'error' ? 'error' : log.level === 'warning' ? 'warning' : 'info'}-500">
                   <span class="opacity-70 mr-2">[{log.timestamp.toLocaleTimeString()}]</span>
                   <span class="font-bold mr-2">[{log.level.toUpperCase()}]</span>
                   <span>{log.message}</span>

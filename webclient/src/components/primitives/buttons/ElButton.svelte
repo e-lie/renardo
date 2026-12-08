@@ -7,6 +7,7 @@
     variant = 'primary',
     disabled = false,
     addCss = '',
+    'aria-label': ariaLabel,
     onclick,
     children
   }: {
@@ -15,6 +16,7 @@
     variant?: 'primary' | 'secondary' | 'ghost'
     disabled?: boolean
     addCss?: string
+    'aria-label'?: string
     onclick?: () => void
     children?: Snippet
   } = $props()
@@ -42,6 +44,7 @@
   {type}
   {disabled}
   data-testid={testid}
+  aria-label={ariaLabel}
   class={cssClass}
   onclick={onclick}
 >

@@ -110,7 +110,7 @@ export function useUserDirectoryStore(): UserDirectoryStoreInterface {
     },
 
     navigateToEntry: async (entry: DirectoryEntry) => {
-      if (entry.type === 'directory') {
+      if (entry.is_directory) {
         // Navigate to subdirectory
         const state = writableUserDirectoryStore
         const currentState = await new Promise<UserDirectoryStateInterface>((resolve) => {
@@ -128,7 +128,7 @@ export function useUserDirectoryStore(): UserDirectoryStoreInterface {
           const relativePath = entry.path.replace(userDir, '').replace(/^\//, '')
           await actions.listUserDirectory(relativePath)
         }
-      } else if (entry.type === 'file') {
+      } else if (!entry.is_directory) {
         // Handle file click (could load in editor, etc.)
         console.log('File clicked:', entry.path)
       }

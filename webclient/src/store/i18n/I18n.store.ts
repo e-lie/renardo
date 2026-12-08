@@ -33,8 +33,8 @@ const actions = {
 const getters = {
   currentLanguage: derived(writableI18nStore, $state => $state.currentLanguage),
   translate: derived(writableI18nStore, $state => {
-    return (key: TranslationKey): string => {
-      return translations[$state.currentLanguage][key]
+    return (key: string): string => {
+      return translations[$state.currentLanguage][key as TranslationKey]
     }
   })
 }
