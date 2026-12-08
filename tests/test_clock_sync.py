@@ -45,6 +45,7 @@ class FakeTimeline:
 
     def set_quantum(self, quantum):
         self.calls.append(("set_quantum", quantum))
+        self.quantum = quantum
 
     def request_beat(self, beat, at_wall_time, bpm=None):
         self.calls.append(("request_beat", beat, at_wall_time))
@@ -532,6 +533,84 @@ def test_link_status_shows_the_sync_state(monkeypatch, capsys):
         assert field in out
     assert "Phase offset" not in out
     assert "Sync Interval" not in out
+
+
+# ===== Meter changes and Quantum =====
+
+def test_meter_change_without_link_is_immediate():
+    timeline = FakeTimeline(bpm=120.0)
+    clock = make_clock(timeline=timeline)
+    clock._current_beat = 1.0
+
+    clock.meter = (3, 4)
+
+    assert clock.meter == (3, 4)
+    assert clock.next_bar() == 3.0
+    assert timeline.calls == []
+
+
+def link_clock_at_known_beat(monkeypatch):
+    clock, fake_link, link_timeline = make_link_clock(monkeypatch=monkeypatch)
+    # Anchor the Link timeline on a known beat in the middle of a 4/4 bar
+    link_timeline.beat0, link_timeline.time0 = 5.0, 1000.0
+    link_timeline.calls.clear()
+    clock._timing_tick(1000.0)
+    return clock, link_timeline
+
+
+def test_meter_change_with_link_waits_for_the_next_bar(monkeypatch, caplog):
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    clock, link_timeline = link_clock_at_known_beat(monkeypatch)
+
+    clock.meter = (3, 4)
+
+    # Nothing happens yet: the old meter still drives next_bar()
+    assert link_timeline.calls == []
+    assert clock.meter == (4, 4)
+    assert clock.next_bar() == 8.0
+    assert len(clock.scheduling_queue) == 0
+
+    clock._timing_tick(link_timeline.time_at(7.9))
+    assert link_timeline.calls == []
+
+    target_time = link_timeline.time_at(8.0)
+    with caplog.at_level(logging.INFO):
+        clock._timing_tick(target_time)
+
+    assert [c[0] for c in link_timeline.calls] == ["set_quantum", "request_beat"]
+    assert link_timeline.calls[0] == ("set_quantum", 3.0)
+    assert link_timeline.calls[1] == ("request_beat", pytest.approx(8.0),
+                                      target_time)
+    assert clock.meter == (3, 4)
+    assert any("jump" in r.message for r in caplog.records
+               if r.levelno == logging.INFO)
+
+    clock._timing_tick(target_time + 0.5)
+    assert len(link_timeline.calls) == 2
+
+
+def test_last_meter_change_before_the_bar_wins(monkeypatch):
+    clock, link_timeline = link_clock_at_known_beat(monkeypatch)
+
+    clock.meter = (3, 4)
+    clock.meter = (7, 8)
+    clock._timing_tick(link_timeline.time_at(8.0))
+
+    assert [c for c in link_timeline.calls if c[0] == "set_quantum"] == [
+        ("set_quantum", 3.5)
+    ]
+    assert clock.meter == (7, 8)
+
+
+def test_disabling_link_applies_a_pending_meter_at_once(monkeypatch):
+    clock, link_timeline = link_clock_at_known_beat(monkeypatch)
+    clock.meter = (3, 4)
+
+    clock.sync_to_link(enabled=False)
+
+    assert clock.meter == (3, 4)
+    clock._timing_tick(link_timeline.time_at(8.0))
+    assert [c for c in link_timeline.calls if c[0] == "set_quantum"] == []
 
 
 @pytest.mark.link

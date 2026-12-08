@@ -126,6 +126,10 @@ class TempoClock(object):
         # queue because blocks run one Lookahead before their Beat.
         self._pending_tempo = None
 
+        # A meter change waiting for the timing thread to apply it while Link
+        # is on. Stored as (target_beat, meter), same reason as above.
+        self._pending_meter = None
+
         # The duration to sleep while continually looping
         self.sleep_values = [0.01, 0.001, 0.0001]
         self.sleep_time = 0.0001  # Default to high precision
@@ -323,8 +327,20 @@ class TempoClock(object):
             return False
 
     def disable_link(self):
-        """Disables Ableton Link synchronization without any Beat jump."""
+        """Disables Ableton Link synchronization without any Beat jump.
+
+        A pending meter change is applied at once (without Link a meter change
+        is immediate).
+        """
         with self._beat_lock:
+            pending_meter = self._pending_meter
+            self._pending_meter = None
+            if pending_meter is not None:
+                object.__setattr__(self, "meter", pending_meter[1])
+                logger.info(
+                    "Pending meter %s applied at once (Link disabled)",
+                    pending_meter[1],
+                )
             if self.link_enabled:
                 now = time.time()
                 beat = self._timeline.beat_at(now)
@@ -533,6 +549,59 @@ class TempoClock(object):
         )
         self._notify_tempo_change(bpm)
 
+    def update_meter(self, meter):
+        """Changes the meter (called by `Clock.meter = (a, b)`).
+
+        Without Link the change is immediate. With Link it is recorded as
+        pending and applied by the timing thread at the start of the next bar
+        (computed with the old meter), never through the scheduling queue:
+        the Link Quantum becomes the new `bar_length()` and the current Beat
+        is requested again so Renardo's bars realign on the Link bar grid.
+        Until then `meter`, `bar_length()` and `next_bar()` keep the old
+        meter. A new write before the change is applied replaces it.
+
+        The resulting one-time Beat jump is accepted and logged; the
+        scheduling queue is not shifted. After a forward jump, the blocks
+        whose Beat was skipped run at once and messages already late are
+        dropped by the late message filter; after a backward jump, the blocks
+        wait.
+        """
+        if not self.link_enabled:
+            self._pending_meter = None
+            object.__setattr__(self, "meter", meter)
+            return
+
+        target_beat = self.next_bar()
+        self._pending_meter = (target_beat, meter)
+        logger.debug(
+            "Meter change recorded: beat=%.3f meter=%s", target_beat, meter
+        )
+
+    def _apply_pending_meter(self, beat, now):
+        """Applies the pending meter change once `beat` reaches it (Link on)."""
+        pending = self._pending_meter
+        if pending is None or not self.link_enabled:
+            return
+
+        target_beat, meter = pending
+        if beat < target_beat:
+            return
+
+        with self._beat_lock:
+            timeline = self._timeline
+            beat_before = timeline.beat_at(now)
+            object.__setattr__(self, "meter", meter)
+            quantum = self.bar_length()
+            timeline.set_quantum(quantum)
+            timeline.request_beat(beat_before, now)
+            beat_after = timeline.beat_at(now)
+            self._current_beat = self.beat = beat_after
+            self._pending_meter = None
+        logger.info(
+            "Meter %s -> quantum %g, beat jump %+.3f (%.3f -> %.3f)",
+            meter, quantum, beat_after - beat_before, beat_before, beat_after,
+        )
+
     def _notify_tempo_change(self, bpm):
         """Pushes a newly applied tempo to Ableton Live.
 
@@ -615,6 +684,8 @@ class TempoClock(object):
             # Schedule for next bar
 
             start_beat, start_time = self.update_tempo(value)
+        elif attr == "meter" and self.__setup:
+            self.update_meter(value)
         elif attr == "lookahead" and self.__setup:
             object.__setattr__(self, "lookahead", float(value))
             self._check_offsets()
@@ -817,7 +888,10 @@ class TempoClock(object):
         # target Beat (never through the scheduling queue).
         self._apply_pending_tempo(beat)
 
-        return beat
+        # Apply a pending meter change (Link only) at the start of its bar.
+        self._apply_pending_meter(beat, now)
+
+        return self._current_beat
 
     def _timing_thread_loop(self):
         """
