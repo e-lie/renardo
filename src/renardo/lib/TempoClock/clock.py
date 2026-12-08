@@ -17,7 +17,7 @@ from . import osc_trigger
 from .osc_trigger import OscTrigger, trig
 
 from renardo.lib.Player import Player
-from renardo.lib.TimeVar import TimeVar
+from renardo.lib.TimeVar import TimeVar, linvar
 from renardo.sc_backend.Midi import MidiIn, MIDIDeviceNotFound
 from renardo.sc_backend import TempoClient, ServerManager
 from renardo.settings_manager import settings
@@ -31,6 +31,47 @@ except ImportError:
     LINK_AVAILABLE = False
 
 logger = get_logger('lib.TempoClock.clock')
+
+# Tempo differences below this value (bpm) are not worth a push to Link and
+# identify the echo of our own push in the Link tempo callback.
+TEMPO_EPSILON = 0.01
+
+
+class TempoDriver(object):
+    """State of a tempo TimeVar driving the Link session tempo.
+
+    A continuous TimeVar (`linvar` and its subclasses `expvar`, `sinvar`,
+    `xvar`, `yvar`) is sampled every `Clock.link_tempo_period` beats; any
+    other TimeVar is stepped: its value is sent as soon as it changes.
+    """
+
+    def __init__(self, timevar, start_beat):
+        self.timevar = timevar
+        # A TimeVar only moves its position forward. Blocks evaluate
+        # `Clock.bpm` at their Beat, one Lookahead before the real Beat
+        # (players read `float(Clock.bpm)`), which would make the driver see
+        # the next step early. The driver evaluates its own copy instead.
+        self._evaluated = timevar.independent_copy()
+        self.continuous = isinstance(timevar, linvar)
+        self.start_beat = float(start_beat)
+        self.last_value = None       # last value sent to Link
+        self.next_push_beat = None   # continuous only
+        # Set by the Link tempo callback (another peer changed the tempo),
+        # handled by the next timing tick.
+        self.force_push = False
+
+    def value_at(self, beat):
+        """Value of the tempo TimeVar at the real `beat`."""
+        source = self.timevar
+        evaluated = self._evaluated
+        if evaluated.values is not source.values or evaluated.dur is not source.dur:
+            # Updated in place (e.g. `var.name = var(...)`)
+            evaluated = self._evaluated = source.independent_copy()
+        return float(evaluated.now(beat))
+
+    @property
+    def kind(self):
+        return "continuous" if self.continuous else "stepped"
 
 
 class TempoClock(object):
@@ -129,6 +170,12 @@ class TempoClock(object):
         # A meter change waiting for the timing thread to apply it while Link
         # is on. Stored as (target_beat, meter), same reason as above.
         self._pending_meter = None
+
+        # Tempo TimeVar driver (Link on only), run by the timing thread, see
+        # `_run_tempo_driver`. `link_tempo_period` is the sampling period in
+        # beats of a continuous tempo TimeVar.
+        self._tempo_driver = None
+        self.link_tempo_period = 1
 
         # The duration to sleep while continually looping
         self.sleep_values = [0.01, 0.001, 0.0001]
@@ -313,6 +360,11 @@ class TempoClock(object):
                 self._last_update_time = now
                 beat_after = self._current_beat
 
+            # A tempo TimeVar already in Clock.bpm drives the Link tempo from
+            # the next bar, as if it had been written with Link on.
+            if isinstance(self.bpm, TimeVar):
+                self._install_tempo_driver(self.bpm)
+
             # 7. Report
             logger.info(
                 "Ableton Link enabled: tempo=%.2f bpm, peers=%d, quantum=%g, "
@@ -333,6 +385,9 @@ class TempoClock(object):
         is immediate).
         """
         with self._beat_lock:
+            # Without Link, a tempo TimeVar left in Clock.bpm goes back to the
+            # local behaviour.
+            self._stop_tempo_driver("Link disabled")
             pending_meter = self._pending_meter
             self._pending_meter = None
             if pending_meter is not None:
@@ -370,23 +425,23 @@ class TempoClock(object):
         """
         if not self.link_enabled:
             return
-        override = self._link_tempo_override(bpm)
-        if override is not None:
-            # A tempo driver wins over the external change: send it back.
-            self._timeline.set_tempo(float(override), time.time())
+        driver = self._tempo_driver
+        if driver is not None and self._current_beat >= driver.start_beat:
+            if (driver.last_value is not None
+                    and abs(float(bpm) - driver.last_value) <= TEMPO_EPSILON):
+                # Echo of our own push
+                return
+            # The tempo TimeVar wins over the external change. The value is
+            # sent back by the next timing tick, not from this Link thread.
+            logger.info(
+                "[Link] External tempo %.2f bpm overwritten by the tempo "
+                "TimeVar", bpm,
+            )
+            driver.force_push = True
             return
         if not isinstance(self.bpm, TimeVar):
             object.__setattr__(self, "bpm", float(bpm))
         logger.debug("[Link] Tempo changed by a peer: %.2f bpm", bpm)
-
-    def _link_tempo_override(self, bpm):
-        """Returns the tempo to send back to Link instead of adopting `bpm`.
-
-        `None` (the default) adopts the external tempo. A tempo TimeVar
-        driven by the clock overrides this to keep the code the source of
-        truth.
-        """
-        return None
 
     def _on_link_num_peers(self, num_peers):
         """Link peers callback (called from a Link thread)."""
@@ -424,6 +479,17 @@ class TempoClock(object):
             print(f"Lookahead: {self.lookahead:.3f} s")
             print(f"midi_offset: {self.midi_offset:+.3f} s")
             print(f"audio_offset: {self.audio_offset:+.3f} s")
+            driver = self._tempo_driver
+            if driver is not None:
+                print(
+                    f"TimeVar tempo driver: active ({driver.kind}, "
+                    f"link_tempo_period={self.link_tempo_period:g})"
+                )
+            else:
+                print(
+                    "TimeVar tempo driver: inactive "
+                    f"(link_tempo_period={self.link_tempo_period:g})"
+                )
 
         except Exception as e:
             logger.error("Error getting Ableton Link status: %s", e)
@@ -450,6 +516,7 @@ class TempoClock(object):
         on the current time.
         """
         self._pending_tempo = None
+        self._stop_tempo_driver("immediate tempo change")
         now = time.time()
         current_beat = self.now()
         self._timeline.set_tempo(float(bpm), now)
@@ -472,8 +539,12 @@ class TempoClock(object):
 
         A fixed tempo change is stored as pending and applied by the timing
         thread as soon as the real Beat reaches the target (see
-        `_apply_pending_tempo`). A tempo TimeVar keeps its historical path and
-        is scheduled in the queue at the next bar.
+        `_apply_pending_tempo`); it stops a tempo TimeVar driver.
+
+        A tempo TimeVar with Link on installs a tempo driver run by the timing
+        thread from the next bar (see `_run_tempo_driver`). Without Link it
+        keeps its historical path and is scheduled in the queue at the next
+        bar.
 
         Returns the beat and start time of the next change.
         This ensures tempo changes happen at musically sensible moments.
@@ -484,11 +555,16 @@ class TempoClock(object):
             raise ValueError(err)
 
         if isinstance(bpm, TimeVar):
-            # A tempo TimeVar is not a fixed change: keep the existing
-            # scheduling path (a Link tempo driver is a later ticket).
+            # A tempo TimeVar is not a fixed change: it replaces any pending
+            # one.
             self._pending_tempo = None
+            if self.link_enabled:
+                object.__setattr__(self, "bpm", bpm)
+                driver = self._install_tempo_driver(bpm)
+                return driver.start_beat, self.time_at(driver.start_beat)
             return self._schedule_timevar_tempo(bpm)
 
+        self._stop_tempo_driver("fixed tempo written")
         target_beat = self.next_bar()
         old_bpm = self.get_bpm()
         # Time of the target Beat with the old tempo (the pending change is
@@ -602,6 +678,82 @@ class TempoClock(object):
             meter, quantum, beat_after - beat_before, beat_before, beat_after,
         )
 
+    def _install_tempo_driver(self, timevar):
+        """Makes `timevar` drive the Link tempo from the next bar."""
+        driver = TempoDriver(timevar, self.next_bar())
+        self._tempo_driver = driver
+        logger.info(
+            "Tempo TimeVar driver installed: %s, start beat %.3f, "
+            "link_tempo_period=%g",
+            driver.kind, driver.start_beat, self.link_tempo_period,
+        )
+        return driver
+
+    def _stop_tempo_driver(self, reason):
+        if self._tempo_driver is not None:
+            self._tempo_driver = None
+            logger.info("Tempo TimeVar driver stopped (%s)", reason)
+
+    def _run_tempo_driver(self, beat, now):
+        """Sends the tempo TimeVar value to the Link timeline (timing thread).
+
+        Never runs through the scheduling queue: blocks are computed one
+        Lookahead before their Beat, a tempo pushed from there would pivot the
+        Link timeline in the future.
+
+        The TimeVar is evaluated at the real Beat passed explicitly. A stepped
+        TimeVar is evaluated on every tick (1 ms): `TimeVar.now(beat)` costs
+        about 1 µs (incremental index lookup), so no throttling is needed.
+        Renardo keeps reading its Beat from Link, so it follows the staircase
+        actually sent, not the ideal curve. Accepted error: an event computed
+        in the Lookahead window just before a step is timestamped with the
+        old tempo.
+        """
+        driver = self._tempo_driver
+        if driver is None or not self.link_enabled or beat < driver.start_beat:
+            return
+
+        timeline = self._timeline
+        if driver.force_push:
+            driver.force_push = False
+            value = driver.value_at(beat)
+            timeline.set_tempo(value, now)
+            driver.last_value = value
+            if driver.continuous:
+                driver.next_push_beat = beat + self.link_tempo_period
+            logger.debug("Tempo TimeVar pushed back: %.2f bpm", value)
+            return
+
+        if driver.continuous:
+            if driver.next_push_beat is not None and beat < driver.next_push_beat:
+                return
+            value = driver.value_at(beat)
+            if abs(value - timeline.tempo()) > TEMPO_EPSILON:
+                timeline.set_tempo(value, now)
+                driver.last_value = value
+                logger.debug(
+                    "Tempo TimeVar sample pushed: beat=%.3f bpm=%.2f",
+                    beat, value,
+                )
+            # Keep the samples on the grid of the period (no drift from the
+            # tick resolution), unless the Beat jumped past it.
+            base = driver.next_push_beat
+            if base is None:
+                base = driver.start_beat
+            next_push = base + self.link_tempo_period
+            if next_push <= beat:
+                next_push = beat + self.link_tempo_period
+            driver.next_push_beat = next_push
+        else:
+            value = driver.value_at(beat)
+            if driver.last_value is None or value != driver.last_value:
+                timeline.set_tempo(value, now)
+                driver.last_value = value
+                logger.debug(
+                    "Tempo TimeVar step pushed: beat=%.3f bpm=%.2f",
+                    beat, value,
+                )
+
     def _notify_tempo_change(self, bpm):
         """Pushes a newly applied tempo to Ableton Live.
 
@@ -704,6 +856,18 @@ class TempoClock(object):
             )
             self.midi_offset = -float(value)
             self.audio_offset = -float(value)
+        elif attr == "link_tempo_period" and self.__setup:
+            try:
+                period = float(value)
+            except (TypeError, ValueError):
+                period = 0.0
+            if period <= 0:
+                logger.warning(
+                    "Clock.link_tempo_period must be a positive number of "
+                    "beats, %r ignored", value,
+                )
+            else:
+                object.__setattr__(self, "link_tempo_period", period)
         elif attr in ("link_phase_offset", "link_quantum") and self.__setup:
             logger.warning(
                 "Clock.%s is deprecated and has no effect", attr
@@ -890,6 +1054,9 @@ class TempoClock(object):
 
         # Apply a pending meter change (Link only) at the start of its bar.
         self._apply_pending_meter(beat, now)
+
+        # Drive the Link tempo from a tempo TimeVar (Link only).
+        self._run_tempo_driver(self._current_beat, now)
 
         return self._current_beat
 
