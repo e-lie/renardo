@@ -44,7 +44,7 @@ export interface ConsoleMessageInterface {
   id: string
   timestamp: Date
   level: 'info' | 'warning' | 'error' | 'debug'
-  source: 'backend' | 'runtime' | 'system'
+  source: 'backend' | 'runtime' | 'system' | 'sc_backend'
   message: string
   metadata?: Record<string, any>
 }

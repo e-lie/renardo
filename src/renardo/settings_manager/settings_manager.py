@@ -316,8 +316,14 @@ class SettingsManager:
             return self.get_renardo_user_dir() / "startup_files"
         elif path_name == "SCCODE_LIBRARY":
             return self.get_renardo_user_dir() / self.get("sc_backend.SCCODE_LIBRARY_DIR_NAME")
-        elif path_name == "SPECIAL_SCCODE_DIR":
-            return self.get_renardo_user_dir() / self.get("sc_backend.SPECIAL_SCCODE_DIR_NAME")
+        elif path_name == "BUILTIN_RESOURCES_DIR":
+            return self.get_path("RENARDO_ROOT_PATH") / "builtin_resources"
+        elif path_name == "BUILTIN_SPECIAL_SCCODE_DIR":
+            return self.get_path("BUILTIN_RESOURCES_DIR") / "special_sccode"
+        elif path_name == "BUILTIN_SCCODE_LIBRARY":
+            return self.get_path("BUILTIN_RESOURCES_DIR") / "sccode_library"
+        elif path_name == "BUILTIN_SAMPLES_DIR":
+            return self.get_path("BUILTIN_RESOURCES_DIR") / "sample_packs"
         elif path_name == "LOOP_PATH":
             return self.get_path("SAMPLES_DIR") / self.get("samples.DEFAULT_SAMPLE_PACK_NAME") / self.get("samples.LOOP_DIR_NAME")
         # Directory for permanent/externally managed .scd file for synths

@@ -12,7 +12,10 @@ from typing import Dict, Any, Optional
 
 from renardo.lib.InstrumentProxy import InstrumentProxy
 from renardo.lib.music_resource import Instrument, Effect, ResourceType
+from renardo.logger import get_logger
 from renardo.settings_manager import settings
+
+logger = get_logger("runtime.sccode_resources")
 
 
 class SCEffect(Effect):
@@ -51,7 +54,7 @@ class SCEffect(Effect):
             sceffects_temporary_file.write_text(self.code)
             self.server.loadSynthDef(str(sceffects_temporary_file))
         except Exception as e:
-            print(f"{e.__class__.__name__}: Effect '{self.shortname}' could not be added to the server:\n{e}")
+            logger.warning(f"{e.__class__.__name__}: Effect '{self.shortname}' could not be added to the server:\n{e}")
         return None
 
 
@@ -136,7 +139,7 @@ class SCInstrument(Instrument):
             self.synth_added = True
             return SCInstrument.server.loadSynthDef(str(scinstrument_temporary_file))
         except Exception as e:
-            print(f"{e.__class__.__name__}: SynthDef '{self.shortname}' could not be added to the server:\n{e}")
+            logger.warning(f"{e.__class__.__name__}: SynthDef '{self.shortname}' could not be added to the server:\n{e}")
         return None
 
     def complete_code(self):

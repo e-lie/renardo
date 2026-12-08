@@ -6,6 +6,9 @@ export interface InitializationStoreActionsInterface {
   downloadMissing: (downloadSamples: boolean, downloadSccode: boolean) => Promise<void>
   clearLogs: () => void
   subscribeToWebSocket: (wsStore: any) => void
+  dismissSuggestionForSession: () => void
+  setSuggestionEnabled: (enabled: boolean) => Promise<void>
+  disableSuggestion: () => Promise<void>
 }
 
 export interface InitializationStoreGettersInterface {
@@ -19,6 +22,8 @@ export interface InitializationStoreGettersInterface {
   downloadError: Readable<string | null>
   initLogs: Readable<InitLogEntry[]>
   hasAllResources: Readable<boolean>
+  suggestFoxdotResources: Readable<boolean>
+  shouldSuggestFoxdotResources: Readable<boolean>
 }
 
 export interface InitializationStoreInterface {

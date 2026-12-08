@@ -5,6 +5,9 @@ import importlib
 import sys
 
 from renardo.lib.music_resource import ResourceType
+from renardo.logger import get_logger
+
+logger = get_logger("runtime.sccode_resources")
 
 class SCResourceFile:
     """Represents a single SuperCollider synthdef file."""
@@ -66,5 +69,5 @@ class SCResourceFile:
 
             return resource
         except Exception as e:
-            print(f"Error importing {self.path}: {e}")
+            logger.warning(f"Error importing {self.path}: {e}")
             return None

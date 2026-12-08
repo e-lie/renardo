@@ -10,6 +10,7 @@ settings.set_defaults_from_dict({
         "INSTANCIATE_FOXDOT_PLAYERS": True,
         "STARTUP_FILE_NAME": "default.py",
         "DEFAULT_LOG_LEVEL": "WARNING",
+        "SUGGEST_FOXDOT_RESOURCES": True,
     }
 },
 )

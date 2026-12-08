@@ -1,5 +1,5 @@
 import type { Readable } from 'svelte/store'
-import type { TutorialFileInterface, TutorialLanguageInterface } from '@/models/tutorial'
+import type { TutorialFileInterface, TutorialLanguageInterface } from '../../../models/tutorial'
 
 export interface TutorialStoreActionsInterface {
   loadTutorialFiles: (language?: string) => Promise<void>

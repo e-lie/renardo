@@ -1,8 +1,9 @@
 <script lang="ts">
   import LayoutView from './views/Layout.view.svelte';
   import UserDirPickerModal from './components/shared/UserDirPickerModal.component.svelte';
-  import InitModal from './components/shared/InitModal.component.svelte';
+  import FoxdotResourcesSuggestion from './components/shared/FoxdotResourcesSuggestion.component.svelte';
   import { onMount, onDestroy } from 'svelte';
+  import { get } from 'svelte/store';
   import { useAppStore } from './store/root/Root.store';
   import { useConsoleStore } from './store/console/Console.store';
   import { useInitializationStore } from './store/initialization/Initialization.store';
@@ -13,13 +14,26 @@
   const initStore = useInitializationStore();
 
   const { getters: initGetters } = initStore;
-  const { userDirConfigured, samplesInitialized, sccodeInitialized } = initGetters;
+  const { userDirConfigured, shouldSuggestFoxdotResources } = initGetters;
+
+  const SUGGESTION_DELAY_MS = 5 * 60 * 1000;
 
   let showUserDirPicker = $state(false);
-  let showInitModal = $state(false);
+  let showSuggestion = $state(false);
+  let suggestionTimer: ReturnType<typeof setTimeout> | undefined;
 
   let websocketSyncUnsubscribe: (() => void) | undefined;
   let stopAutoSave: (() => void) | undefined;
+
+  function scheduleSuggestion() {
+    clearTimeout(suggestionTimer);
+    suggestionTimer = undefined;
+    if (!get(shouldSuggestFoxdotResources)) return;
+    suggestionTimer = setTimeout(() => {
+      suggestionTimer = undefined;
+      if (get(shouldSuggestFoxdotResources)) showSuggestion = true;
+    }, SUGGESTION_DELAY_MS);
+  }
 
   onMount(async () => {
     appStore.webSocketBackendStore.actions.connect();
@@ -38,12 +52,13 @@
 
     if (!$userDirConfigured) {
       showUserDirPicker = true;
-    } else if (!$samplesInitialized || !$sccodeInitialized) {
-      showInitModal = true;
+    } else {
+      scheduleSuggestion();
     }
   });
 
   onDestroy(() => {
+    clearTimeout(suggestionTimer);
     if (websocketSyncUnsubscribe) {
       websocketSyncUnsubscribe();
     }
@@ -56,9 +71,7 @@
   async function onUserDirConfigured() {
     showUserDirPicker = false;
     await initStore.actions.checkStatus();
-    if (!$samplesInitialized || !$sccodeInitialized) {
-      showInitModal = true;
-    }
+    scheduleSuggestion();
   }
 </script>
 
@@ -69,7 +82,7 @@
   onconfigured={onUserDirConfigured}
 />
 
-<InitModal
-  isOpen={showInitModal}
-  onclose={() => { showInitModal = false; }}
+<FoxdotResourcesSuggestion
+  isOpen={showSuggestion}
+  onclose={() => { showSuggestion = false; }}
 />

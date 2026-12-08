@@ -1,4 +1,4 @@
-import type { TutorialFileInterface, TutorialLanguageInterface } from '@/models/tutorial'
+import type { TutorialFileInterface, TutorialLanguageInterface } from '../../../models/tutorial'
 
 export interface TutorialStateInterface {
   loading: boolean

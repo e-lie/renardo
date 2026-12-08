@@ -1,1 +1,1 @@
-export * from './websocket'
+export * from '../../../models/websocket'

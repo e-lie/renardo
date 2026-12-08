@@ -1,0 +1,5 @@
+{
+    "name": "0_renardo_builtin",
+    "description": "Built-in Renardo instruments and effects, always available",
+    "type": "SCCode Pack"
+}

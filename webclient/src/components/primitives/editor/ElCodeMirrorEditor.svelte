@@ -2,7 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { EditorView, keymap, placeholder as cmPlaceholder, lineNumbers, Decoration, type DecorationSet } from '@codemirror/view';
   import { EditorState, Compartment, StateEffect, StateField, Transaction, Annotation } from '@codemirror/state';
-  import { defaultKeymap, indentWithTab, standardKeymap, insertTab, history } from '@codemirror/commands';
+  import { defaultKeymap, indentWithTab, standardKeymap, history } from '@codemirror/commands';
   import { python } from '@codemirror/lang-python';
   import { javascript } from '@codemirror/lang-javascript';
   import { highlightSelectionMatches } from '@codemirror/search';
@@ -438,7 +438,7 @@
         executionHighlightField,
 
         // Keymaps (standard keymaps only, custom handled via DOM events)
-        keymap.of([...defaultKeymap, ...standardKeymap, indentWithTab, insertTab]),
+        keymap.of([...defaultKeymap, ...standardKeymap, indentWithTab]),
 
         // Event handlers
         EditorView.updateListener.of((update) => {

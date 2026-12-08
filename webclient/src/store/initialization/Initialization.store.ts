@@ -1,5 +1,6 @@
 import { writable, derived } from 'svelte/store'
 import { apiClient } from '../../api-client/rest/api'
+import { logger } from '../../services/logger.service'
 import type {
   InitializationStateInterface,
   InitializationStoreInterface,
@@ -17,7 +18,9 @@ const initialState: InitializationStateInterface = {
   downloading: false,
   downloadComplete: false,
   downloadError: null,
-  initLogs: []
+  initLogs: [],
+  suggestFoxdotResources: true,
+  suggestionDismissedForSession: false
 }
 
 const writableInitStore = writable<InitializationStateInterface>(initialState)
@@ -36,7 +39,8 @@ export function useInitializationStore(): InitializationStoreInterface {
           userDirConfigured: response.user_dir_configured,
           userDir: response.user_dir,
           samplesInitialized: response.samples_initialized,
-          sccodeInitialized: response.sccode_initialized
+          sccodeInitialized: response.sccode_initialized,
+          suggestFoxdotResources: response.suggest_foxdot_resources ?? s.suggestFoxdotResources
         }))
       } catch (error) {
         writableInitStore.update(s => ({ ...s, loading: false }))
@@ -67,6 +71,23 @@ export function useInitializationStore(): InitializationStoreInterface {
 
     clearLogs: () => {
       writableInitStore.update(s => ({ ...s, initLogs: [] }))
+    },
+
+    dismissSuggestionForSession: () => {
+      writableInitStore.update(s => ({ ...s, suggestionDismissedForSession: true }))
+    },
+
+    setSuggestionEnabled: async (enabled: boolean) => {
+      try {
+        await apiClient.post('/api/init/suggestion', { enabled })
+        writableInitStore.update(s => ({ ...s, suggestFoxdotResources: enabled }))
+      } catch (error) {
+        logger.error('InitializationStore', 'Failed to update FoxDot resources suggestion', error)
+      }
+    },
+
+    disableSuggestion: async () => {
+      await actions.setSuggestionEnabled(false)
     },
 
     subscribeToWebSocket: (wsStore: any) => {
@@ -111,6 +132,14 @@ export function useInitializationStore(): InitializationStoreInterface {
   const downloadError = derived(writableInitStore, $s => $s.downloadError)
   const initLogs = derived(writableInitStore, $s => $s.initLogs)
   const hasAllResources = derived(writableInitStore, $s => $s.samplesInitialized && $s.sccodeInitialized)
+  const suggestFoxdotResources = derived(writableInitStore, $s => $s.suggestFoxdotResources)
+  const shouldSuggestFoxdotResources = derived(
+    writableInitStore,
+    $s =>
+      $s.suggestFoxdotResources &&
+      !$s.suggestionDismissedForSession &&
+      (!$s.samplesInitialized || !$s.sccodeInitialized)
+  )
 
   const getters: InitializationStoreGettersInterface = {
     loading,
@@ -122,7 +151,9 @@ export function useInitializationStore(): InitializationStoreInterface {
     downloadComplete,
     downloadError,
     initLogs,
-    hasAllResources
+    hasAllResources,
+    suggestFoxdotResources,
+    shouldSuggestFoxdotResources
   }
 
   return { actions, getters }

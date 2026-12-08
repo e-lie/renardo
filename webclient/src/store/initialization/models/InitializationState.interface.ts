@@ -14,4 +14,6 @@ export interface InitializationStateInterface {
   downloadComplete: boolean
   downloadError: string | null
   initLogs: InitLogEntry[]
+  suggestFoxdotResources: boolean
+  suggestionDismissedForSession: boolean
 }

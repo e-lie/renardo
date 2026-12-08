@@ -6,7 +6,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from ..websocket.manager import websocket_manager
-from ...settings_manager import SettingsManager
+from ...settings_manager import SettingsManager, settings
 
 router = APIRouter(prefix="/api/init", tags=["init"])
 _executor = ThreadPoolExecutor(max_workers=2)
@@ -34,30 +34,35 @@ async def get_init_status():
     """Get initialization status: user dir configured + resources downloaded."""
     from ...gatherer.sample_management.default_samples import (
         is_default_spack_initialized,
-        backfill_sample_markers,
     )
     from ...gatherer.sccode_management.default_sccode_pack import (
         is_default_sccode_pack_initialized,
-        is_special_sccode_initialized,
-        backfill_sccode_markers,
     )
 
     user_dir_configured = _is_user_dir_configured()
     user_dir = str(SettingsManager.get_renardo_user_dir())
 
-    # Backfill markers for directories that already have content (previous installs, manual setup)
-    backfill_sample_markers()
-    backfill_sccode_markers()
-
     samples_initialized = is_default_spack_initialized()
-    sccode_initialized = is_default_sccode_pack_initialized() and is_special_sccode_initialized()
+    sccode_initialized = is_default_sccode_pack_initialized()
 
     return {
         "user_dir_configured": user_dir_configured,
         "user_dir": user_dir,
         "samples_initialized": samples_initialized,
         "sccode_initialized": sccode_initialized,
+        "suggest_foxdot_resources": settings.get("core.SUGGEST_FOXDOT_RESOURCES", True),
     }
+
+
+class SuggestionRequest(BaseModel):
+    enabled: bool
+
+
+@router.post("/suggestion")
+async def set_suggestion(request: SuggestionRequest):
+    settings.set("core.SUGGEST_FOXDOT_RESOURCES", request.enabled)
+    settings.save_to_file()
+    return {"success": True, "suggest_foxdot_resources": request.enabled}
 
 
 class DownloadMissingRequest(BaseModel):
@@ -104,6 +109,7 @@ def _download_task(download_samples: bool, download_sccode: bool, loop):
 
     logger = WsLogger()
     success = True
+    failed_packs = []
 
     try:
         if download_samples:
@@ -113,10 +119,12 @@ def _download_task(download_samples: bool, download_sccode: bool, loop):
             )
 
             if not is_default_spack_initialized():
+                pack_name = settings.get("samples.DEFAULT_SAMPLE_PACK_NAME")
                 logger.info("Starting sample pack download...")
                 result = download_default_sample_pack(logger)
                 if not result:
-                    logger.error("Sample pack download failed.")
+                    logger.error(f"Sample pack '{pack_name}' download failed.")
+                    failed_packs.append(f"sample pack '{pack_name}'")
                     success = False
                 else:
                     logger.info("Sample pack downloaded successfully.")
@@ -126,29 +134,16 @@ def _download_task(download_samples: bool, download_sccode: bool, loop):
         if download_sccode:
             from ...gatherer.sccode_management.default_sccode_pack import (
                 is_default_sccode_pack_initialized,
-                is_special_sccode_initialized,
                 download_sccode_pack,
-                provision_special_sccode_pack,
             )
-            from ...settings_manager import settings as _settings
-
-            if not is_special_sccode_initialized():
-                logger.info("Provisioning special SCCode...")
-                result = provision_special_sccode_pack(logger)
-                if not result:
-                    logger.error("Special SCCode provisioning failed.")
-                    success = False
-                else:
-                    logger.info("Special SCCode provisioned successfully.")
-            else:
-                logger.info("Special SCCode already initialized.")
 
             if not is_default_sccode_pack_initialized():
-                pack_name = _settings.get("sc_backend.DEFAULT_SCCODE_PACK_NAME")
+                pack_name = settings.get("sc_backend.DEFAULT_SCCODE_PACK_NAME")
                 logger.info(f"Starting SCCode pack '{pack_name}' download...")
                 result = download_sccode_pack(pack_name, logger)
                 if not result:
                     logger.error(f"SCCode pack '{pack_name}' download failed.")
+                    failed_packs.append(f"SCCode pack '{pack_name}'")
                     success = False
                 else:
                     logger.info(f"SCCode pack '{pack_name}' downloaded successfully.")
@@ -162,4 +157,5 @@ def _download_task(download_samples: bool, download_sccode: bool, loop):
     if success:
         logger._send("info", "All downloads complete.", metadata={"event": "init_complete"})
     else:
-        logger._send("error", "Some downloads failed.", metadata={"event": "init_error"})
+        detail = ", ".join(failed_packs) if failed_packs else "unexpected error"
+        logger._send("error", f"Some downloads failed: {detail}.", metadata={"event": "init_error"})
