@@ -65,7 +65,11 @@ def _load_play(namespace):
                 resource_type=ResourceType.INSTRUMENT,
                 category="sampler",
             )
-            namespace["play"] = resource_file.load_resource_from_python()
+            instrument = resource_file.load_resource_from_python()
+            if instrument is None:
+                logger.warning(f"Resource {_special / filename} could not be loaded")
+                continue
+            namespace["play"] = instrument
         except Exception as e:
             logger.warning(f"Resource {_special / filename} could not be loaded : {e}")
 

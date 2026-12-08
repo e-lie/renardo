@@ -83,7 +83,7 @@ def _log_missing_foxdot_packs():
     if missing:
         get_logger("runtime").info(
             "Only built-in resources are loaded (missing: %s). "
-            "Download them from the web client suggestion or the collections screen.",
+            "Download them from the web client suggestion or with the resources gatherer.",
             ", ".join(missing),
         )
 
