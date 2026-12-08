@@ -1,5 +1,6 @@
 import inspect
 import sys
+import time
 
 from types import FunctionType, MethodType
 
@@ -173,8 +174,12 @@ class QueueBlock(object):
         self.send_osc_messages()
 
     def append_osc_message(self, message):
-        """ Adds an OSC bundle if the timetag is not in the past """
-        if message.timetag > self.metro.get_time():
+        """ Adds an OSC bundle if the timetag is not in the past.
+
+        The comparison is made against wall time (and not against a time that
+        includes `nudge` / `hard_nudge`).
+        """
+        if message.timetag > time.time():
             self.osc_messages.append(message)
         return
 
