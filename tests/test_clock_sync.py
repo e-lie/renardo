@@ -5,9 +5,13 @@ The clock is driven by a fake timeline and by calls to `_timing_tick(now)` /
 SuperCollider, MIDI hardware or real time elapsing.
 """
 import logging
+import threading
 import time
+import types
 
 import pytest
+
+import renardo
 
 from renardo.lib.TempoClock.clock import TempoClock
 import renardo.lib.TempoClock.clock as clock_module
@@ -246,3 +250,144 @@ def test_dropped_message_warning_is_rate_limited(caplog, monkeypatch):
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "dropped" in warnings[0].message
+
+
+# ===== Fixed tempo changes outside the scheduling queue =====
+
+def test_bpm_change_is_not_scheduled_in_the_queue():
+    clock = make_clock()
+    clock.bpm = 140.0
+    assert len(clock.scheduling_queue) == 0
+
+
+def test_pending_tempo_applies_to_time_at_after_the_target_beat():
+    clock = make_clock()
+    clock._current_beat = 1.0
+    clock.bpm = 140.0
+    target = clock.next_bar()  # 4.0
+
+    target_time = clock.time_at(target)
+    assert target_time == pytest.approx(2.0)  # old tempo: 4 beats at 120 bpm
+    assert clock.time_at(target + 4.0) == pytest.approx(
+        target_time + 4.0 * 60.0 / 140.0
+    )
+    # Before the target Beat the old tempo still applies
+    assert clock.time_at(target - 1.0) == pytest.approx(1.5)
+
+
+def test_pending_tempo_is_applied_once_on_the_target_tick():
+    timeline = FakeTimeline(bpm=120.0)
+    clock = make_clock(timeline=timeline)
+    clock.bpm = 140.0  # target Beat 4.0, pivot at 2.0 with the old tempo
+
+    def set_tempo_calls():
+        return [c for c in timeline.calls if c[0] == "set_tempo"]
+
+    clock._timing_tick(clock.time_at(3.5))
+    assert set_tempo_calls() == []
+
+    clock._timing_tick(2.0)  # wall time of the target Beat, old tempo
+    assert set_tempo_calls() == [("set_tempo", 140.0, 2.0)]
+
+    clock._timing_tick(2.5)
+    assert len(set_tempo_calls()) == 1
+
+
+def test_last_pending_tempo_change_wins():
+    timeline = FakeTimeline(bpm=120.0)
+    clock = make_clock(timeline=timeline)
+    clock.bpm = 130.0
+    clock._current_beat = 2.0
+    clock.bpm = 160.0
+
+    clock._timing_tick(2.0)  # target Beat 4.0
+
+    set_tempo_calls = [c for c in timeline.calls if c[0] == "set_tempo"]
+    assert set_tempo_calls == [("set_tempo", 160.0, 2.0)]
+
+
+def test_update_tempo_now_cancels_a_pending_change():
+    timeline = FakeTimeline(bpm=120.0)
+    clock = make_clock(timeline=timeline)
+    clock.bpm = 140.0  # pending at Beat 4.0
+
+    before = time.time()
+    clock.update_tempo_now(100.0)
+    after = time.time()
+
+    set_tempo_calls = [c for c in timeline.calls if c[0] == "set_tempo"]
+    assert len(set_tempo_calls) == 1
+    assert set_tempo_calls[0][1] == 100.0
+    assert before <= set_tempo_calls[0][2] <= after
+
+    # The cancelled change is never applied later
+    clock._timing_tick(after + 0.1)
+    assert len([c for c in timeline.calls if c[0] == "set_tempo"]) == 1
+
+
+def test_tempo_change_notifies_backends_when_applied(monkeypatch):
+    clock = make_clock()
+    notified = []
+    monkeypatch.setattr(clock, "_notify_tempo_change", notified.append)
+    clock.bpm = 140.0
+
+    clock._timing_tick(clock.time_at(3.0))
+    assert notified == []
+
+    clock._timing_tick(clock.time_at(4.0))
+    assert notified == [140.0]
+
+    clock._timing_tick(clock.time_at(5.0))
+    assert notified == [140.0]
+
+
+def test_applied_tempo_is_pushed_to_link_and_live(monkeypatch):
+    clock = make_clock()
+    pushed = []
+
+    class FakeSession:
+        def setTempo(self, bpm, link_time):
+            pushed.append(("link", bpm, link_time))
+
+    class FakeLink:
+        def captureSessionState(self):
+            return FakeSession()
+
+        def clock(self):
+            return self
+
+        def micros(self):
+            return 123456
+
+        def commitSessionState(self, session):
+            pass
+
+    class FakeProject:
+        def __init__(self):
+            self.done = threading.Event()
+
+        def change_ableton_bpm(self, bpm):
+            pushed.append(("live", bpm))
+            self.done.set()
+
+    class FakeSettings:
+        def get(self, key, default=None):
+            if key == "ableton_backend.ABLETON_BACKEND_ENABLED":
+                return True
+            return default
+
+    project = FakeProject()
+    monkeypatch.setattr(clock_module, "settings", FakeSettings())
+    monkeypatch.setattr(
+        renardo, "runtime",
+        types.SimpleNamespace(ableton_project=project),
+        raising=False,
+    )
+    clock.link = FakeLink()
+    clock.link_enabled = True
+
+    clock._notify_tempo_change(150.0)
+
+    assert ("link", 150.0, 123456) in pushed
+    assert project.done.wait(2.0)
+    assert ("live", 150.0) in pushed
