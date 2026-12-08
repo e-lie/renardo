@@ -112,12 +112,23 @@ class TempoClock(object):
         self.nudge      = 0.0  # If you want to synchronise with something external, adjust the nudge
         self.hard_nudge = 0.0
 
+        # Output offsets per backend (seconds), independent of the tempo.
+        # They are applied by the SuperCollider server manager when building
+        # the bundles.
+        self.midi_offset = float(settings.get("core.MIDI_OUTPUT_OFFSET", 0.0))
+        self.audio_offset = float(settings.get("core.AUDIO_OUTPUT_OFFSET", 0.0))
+
         self.bpm_start_time = time.time()
         self.bpm_start_beat = 0
 
         # The duration to sleep while continually looping
         self.sleep_values = [0.01, 0.001, 0.0001]
         self.sleep_time = 0.0001  # Default to high precision
+
+        # Rate-limited warning for OSC messages dropped because their
+        # timestamp is already in the past.
+        self._dropped_messages = 0
+        self._last_dropped_warning = 0.0
 
         # Debug
         self.debugging = False
@@ -604,6 +615,37 @@ class TempoClock(object):
         self.lookahead = self.latency_values[value]
         return
 
+    def _server(self):
+        """Returns the ServerManager in use, if any."""
+        server = self.__dict__.get("server")
+        if server is None:
+            server = getattr(type(self), "server", None)
+        return server
+
+    def _check_offsets(self):
+        """Warns when an Output offset leaves no room before the lookahead."""
+        lookahead = self.__dict__.get("lookahead", 0.25)
+        midi_offset = self.__dict__.get("midi_offset", 0.0)
+        audio_offset = self.__dict__.get("audio_offset", 0.0)
+        if min(midi_offset, audio_offset) < -(lookahead - 0.02):
+            logger.warning(
+                "Output offset (midi=%.3fs, audio=%.3fs) is larger than the "
+                "lookahead (%.3fs): events of that backend may be sent late. "
+                "Consider increasing Clock.lookahead.",
+                midi_offset, audio_offset, lookahead,
+            )
+
+    def _set_output_offset(self, attr, value):
+        value = float(value)
+        object.__setattr__(self, attr, value)
+        server = self._server()
+        if server is not None:
+            if attr == "midi_offset":
+                server.set_midi_offset(value)
+            else:
+                server.set_audio_offset(value)
+        self._check_offsets()
+
     def __setattr__(self, attr, value):
         if attr == "bpm" and self.__setup:
             # Schedule for next bar
@@ -611,9 +653,26 @@ class TempoClock(object):
             start_beat, start_time = self.update_tempo(value)
         elif attr == "lookahead" and self.__setup:
             object.__setattr__(self, "lookahead", float(value))
+            self._check_offsets()
         elif attr == "latency" and self.__setup:
             # `latency` is a compatibility alias of `lookahead`
             self.lookahead = value
+        elif attr in ("midi_offset", "audio_offset") and self.__setup:
+            self._set_output_offset(attr, value)
+        elif attr == "midi_nudge" and self.__setup:
+            # `midi_nudge` is an exact alias of `midi_offset`
+            self.midi_offset = value
+        elif attr == "scheduling_nudge" and self.__setup:
+            logger.warning(
+                "Clock.scheduling_nudge is deprecated: use Clock.midi_offset / "
+                "Clock.audio_offset (seconds)"
+            )
+            self.midi_offset = -float(value)
+            self.audio_offset = -float(value)
+        elif attr in ("link_phase_offset", "link_quantum") and self.__setup:
+            logger.warning(
+                "Clock.%s is deprecated and has no effect", attr
+            )
         elif attr == "osc_trig_addr":
 
             osc_trigger.configure(addr=value)
@@ -629,9 +688,13 @@ class TempoClock(object):
         return
 
     def __getattr__(self, attr):
-        # Compatibility alias for an attribute that no longer exists
+        # Compatibility aliases for attributes that no longer exist
         if attr == "latency":
             return self.__dict__.get("lookahead", 0.25)
+        if attr == "midi_nudge":
+            return self.__dict__.get("midi_offset", 0.0)
+        if attr == "scheduling_nudge":
+            return -self.__dict__.get("audio_offset", 0.0)
         raise AttributeError(
             "'{}' object has no attribute '{}'".format(
                 type(self).__name__, attr
@@ -928,6 +991,27 @@ class TempoClock(object):
     def osc_message_time(self):
         """ Returns the time an immediate OSC message should be run (now + lookahead) """
         return time.time() + self.lookahead
+
+    def _report_dropped_osc_message(self):
+        """Accounts for an OSC message dropped because its timestamp is past.
+
+        The warning is rate-limited (at most once every 5 seconds) so a slow
+        machine does not flood the log.
+        """
+        with self._beat_lock:
+            self._dropped_messages += 1
+            now = time.time()
+            if now - self._last_dropped_warning < 5.0:
+                return
+            dropped = self._dropped_messages
+            self._dropped_messages = 0
+            self._last_dropped_warning = now
+        logger.warning(
+            "%d OSC message(s) dropped because their timestamp was in the past. "
+            "Consider increasing Clock.lookahead or reducing a negative output "
+            "offset (Clock.midi_offset / Clock.audio_offset).",
+            dropped,
+        )
         
     def start(self):
         """

@@ -4,10 +4,15 @@ The clock is driven by a fake timeline and by calls to `_timing_tick(now)` /
 `_scheduling_tick(now)` with chosen wall times, so nothing depends on Link,
 SuperCollider, MIDI hardware or real time elapsing.
 """
+import logging
+import time
+
 import pytest
 
 from renardo.lib.TempoClock.clock import TempoClock
+import renardo.lib.TempoClock.clock as clock_module
 from renardo.lib.TimeVar import TimeVar
+from renardo.sc_backend.server_manager import ServerManager
 
 
 class FakeTimeline:
@@ -45,10 +50,18 @@ class FakeTimeline:
 
 class FakeServer:
     def __init__(self):
+        self.midi_offset = None
+        self.audio_offset = None
         self.sent = []
 
     def sendOSC(self, message):
         self.sent.append(message)
+
+    def set_midi_offset(self, value):
+        self.midi_offset = value
+
+    def set_audio_offset(self, value):
+        self.audio_offset = value
 
 
 def make_clock(meter=(4, 4), bpm=120.0, timeline=None):
@@ -147,3 +160,89 @@ def test_lookahead_and_latency_are_aliases():
     assert clock.latency == 0.4
     clock.set_latency(1)
     assert clock.lookahead == 0.5
+
+
+# ===== Output offsets =====
+
+def test_midi_bundles_use_midi_offset_and_zero_nudge():
+    server = ServerManager("127.0.0.1", 57110, 57120)
+    server.set_midi_offset(-0.12)
+    timestamp = 100.0
+    packet = {"midinote": 60, "amp": 0.5, "sus": 1.0, "channel": 0}
+    for synthdef in ("MidiInstrumentProxy", "ReaperInstrumentProxy",
+                     "AbletonInstrument"):
+        bundle = server.get_bundle(synthdef, packet, timestamp)
+        assert bundle.timetag == pytest.approx(timestamp - 0.12)
+        inner = bundle.values()[0]
+        assert inner.values()[-1] == 0  # nudge field sent to sclang
+
+
+class FakeFxList:
+    order = [[], [], []]
+
+
+class FakeSynthDef:
+    name = "fake"
+    bus_name = "bus"
+
+
+def test_audio_bundles_use_audio_offset():
+    server = ServerManager("127.0.0.1", 57110, 57120)
+    server.set_audio_offset(0.08)
+    server.synthdefs = {"fake": FakeSynthDef()}
+    server.fxlist = FakeFxList()
+    server.node = 1000
+    server.bus = 4
+    server.max_busses = 100
+    server.num_input_busses = 2
+    server.num_output_busses = 2
+    packet = {"sus": 1.0, "amp": 0.5, "freq": 440.0}
+    bundle = server.get_bundle("fake", packet, 200.0)
+    assert bundle.timetag == pytest.approx(200.08)
+
+
+def test_midi_nudge_is_an_alias_of_midi_offset():
+    clock = make_clock()
+    clock.midi_nudge = 0.05
+    assert clock.midi_offset == 0.05
+    assert clock.midi_nudge == 0.05
+    assert clock.server.midi_offset == 0.05
+
+    clock.midi_offset = -0.02
+    assert clock.midi_nudge == -0.02
+
+
+def test_scheduling_nudge_is_deprecated_and_sets_both_offsets(caplog, monkeypatch):
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    clock = make_clock()
+    with caplog.at_level(logging.WARNING):
+        clock.scheduling_nudge = 0.1
+    assert clock.midi_offset == -0.1
+    assert clock.audio_offset == -0.1
+    assert clock.scheduling_nudge == 0.1
+    assert any("scheduling_nudge" in record.message for record in caplog.records)
+
+
+def test_warning_when_offset_exceeds_lookahead(caplog, monkeypatch):
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    clock = make_clock()
+    assert clock.lookahead == 0.25
+    with caplog.at_level(logging.WARNING):
+        clock.midi_offset = -0.3
+    assert any("lookahead" in record.message for record in caplog.records)
+
+
+def test_dropped_message_warning_is_rate_limited(caplog, monkeypatch):
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    clock = make_clock()
+    with caplog.at_level(logging.WARNING):
+        clock._last_dropped_warning = time.time()
+        clock._report_dropped_osc_message()
+        clock._report_dropped_osc_message()
+        assert not caplog.records
+
+        clock._last_dropped_warning = time.time() - 6
+        clock._report_dropped_osc_message()
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "dropped" in warnings[0].message

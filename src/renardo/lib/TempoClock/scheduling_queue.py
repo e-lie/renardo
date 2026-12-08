@@ -176,11 +176,13 @@ class QueueBlock(object):
     def append_osc_message(self, message):
         """ Adds an OSC bundle if the timetag is not in the past.
 
-        The comparison is made against wall time (and not against a time that
-        includes `nudge` / `hard_nudge`).
+        `message.timetag` is the final timestamp (Output offset already applied
+        by the server manager), so the comparison is made against wall time.
         """
         if message.timetag > time.time():
             self.osc_messages.append(message)
+        else:
+            self.metro._report_dropped_osc_message()
         return
 
     def send_osc_messages(self):
