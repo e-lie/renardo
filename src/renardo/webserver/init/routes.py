@@ -38,7 +38,6 @@ async def get_init_status():
     )
     from ...gatherer.sccode_management.default_sccode_pack import (
         is_default_sccode_pack_initialized,
-        is_special_sccode_initialized,
         backfill_sccode_markers,
     )
 
@@ -50,7 +49,7 @@ async def get_init_status():
     backfill_sccode_markers()
 
     samples_initialized = is_default_spack_initialized()
-    sccode_initialized = is_default_sccode_pack_initialized() and is_special_sccode_initialized()
+    sccode_initialized = is_default_sccode_pack_initialized()
 
     return {
         "user_dir_configured": user_dir_configured,
@@ -126,22 +125,9 @@ def _download_task(download_samples: bool, download_sccode: bool, loop):
         if download_sccode:
             from ...gatherer.sccode_management.default_sccode_pack import (
                 is_default_sccode_pack_initialized,
-                is_special_sccode_initialized,
                 download_sccode_pack,
-                provision_special_sccode_pack,
             )
             from ...settings_manager import settings as _settings
-
-            if not is_special_sccode_initialized():
-                logger.info("Provisioning special SCCode...")
-                result = provision_special_sccode_pack(logger)
-                if not result:
-                    logger.error("Special SCCode provisioning failed.")
-                    success = False
-                else:
-                    logger.info("Special SCCode provisioned successfully.")
-            else:
-                logger.info("Special SCCode already initialized.")
 
             if not is_default_sccode_pack_initialized():
                 pack_name = _settings.get("sc_backend.DEFAULT_SCCODE_PACK_NAME")
