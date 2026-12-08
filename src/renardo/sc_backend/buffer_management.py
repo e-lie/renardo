@@ -16,7 +16,10 @@ from contextlib import closing
 from pathlib import Path
 import heapq
 
+from renardo.logger import get_logger
 from renardo.settings_manager import settings
+
+logger = get_logger("runtime.buffer_manager")
 
 class Buffer:
     def __init__(self, sample_file, buffer_num: int, channels: int = 1):
@@ -58,6 +61,7 @@ class BufferManager:
         # Storage for buffers
         self._buffers: Dict[int, Buffer] = {}  # number -> Buffer
         self._path_to_buffer: Dict[str, Buffer] = {}  # path -> Buffer
+        self._missing_samples_logged: set = set()
 
         # Set up sample pack library paths
         self._sample_library = sample_library
@@ -79,9 +83,17 @@ class BufferManager:
         # Find the sample using SamplePackLibrary
         found_sample = self._sample_library._find_sample(symbol, index)
         if found_sample is None:
+            self._log_missing_sample(symbol)
             return nil
 
         return self._allocate(found_sample)
+
+    def _log_missing_sample(self, symbol: str) -> None:
+        """Log an unknown sample once per symbol instead of raising or warning each beat."""
+        if symbol in self._missing_samples_logged:
+            return
+        self._missing_samples_logged.add(symbol)
+        logger.debug(f"No sample found for symbol {symbol!r}, playing silence")
 
     def _allocate(self, sample_file, force=False) -> Buffer:
         """Allocate and load a sample file into a SuperCollider buffer."""
@@ -168,6 +180,7 @@ class BufferManager:
         # Find the sample using SamplePackLibrary
         found_sample = self._sample_library._find_sample(filename, index)
         if found_sample is None:
+            self._log_missing_sample(filename)
             return 0
 
         # Allocate and load the buffer
