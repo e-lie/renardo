@@ -1,4 +1,4 @@
-import { writable, derived } from 'svelte/store'
+import { writable, derived, get } from 'svelte/store'
 import type {
     BufferInterface,
     TabInterface,
@@ -629,11 +629,25 @@ export function useEditorStore(): EditorStoreInterface {
         })
     }
 
+    // Synchronous accessor for the buffer of the currently active editor tab
+    const activeBuffer = (): BufferInterface | null => {
+        const state = get(writableEditorStore)
+        for (const editor of state.editors.values()) {
+            if (!editor.activeTabId) continue
+            const tab = state.tabs.get(editor.activeTabId)
+            if (!tab) continue
+            const buffer = state.buffers.get(tab.bufferId)
+            if (buffer) return buffer
+        }
+        return null
+    }
+
     const getters: EditorStoreGettersInterface = {
         tabs,
         buffers,
         settings,
         startupBuffer,
+        activeBuffer,
         getEditor,
         getEditorTabs,
         getEditorActiveTab,

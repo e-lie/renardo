@@ -1,4 +1,4 @@
-import type { DirectoryEntry } from '@/models/file-explorer'
+import type { DirectoryEntry } from '../../../models/file-explorer'
 
 export interface UserDirectoryStateInterface {
   loading: boolean

@@ -44,7 +44,7 @@
           {#if player.id != null}
             <button
               class="btn btn-sm variant-filled-error px-2 py-0.5 text-xs"
-              onclick={() => stopPlayer(player.id)}
+              onclick={() => stopPlayer(player.id!)}
               title={`Stop ${player.id}`}
             >
               ■ Stop

@@ -1,5 +1,5 @@
 import type { Readable } from 'svelte/store'
-import type { DirectoryEntry } from '@/models/file-explorer'
+import type { DirectoryEntry } from '../../../models/file-explorer'
 
 export interface UserDirectoryStoreActionsInterface {
   loadUserDirectory: () => Promise<void>
