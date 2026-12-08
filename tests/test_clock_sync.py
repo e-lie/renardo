@@ -341,26 +341,15 @@ def test_tempo_change_notifies_backends_when_applied(monkeypatch):
     assert notified == [140.0]
 
 
-def test_applied_tempo_is_pushed_to_link_and_live(monkeypatch):
+def test_applied_tempo_is_pushed_to_live_but_not_to_link_directly(monkeypatch):
+    """With Link on, the tempo reaches Link through the timeline only."""
     clock = make_clock()
     pushed = []
 
-    class FakeSession:
-        def setTempo(self, bpm, link_time):
-            pushed.append(("link", bpm, link_time))
-
-    class FakeLink:
-        def captureSessionState(self):
-            return FakeSession()
-
-        def clock(self):
-            return self
-
-        def micros(self):
-            return 123456
-
-        def commitSessionState(self, session):
-            pass
+    class UntouchableLink:
+        def __getattr__(self, name):
+            pushed.append(("link", name))
+            raise AssertionError("Link must not be used directly")
 
     class FakeProject:
         def __init__(self):
@@ -383,11 +372,192 @@ def test_applied_tempo_is_pushed_to_link_and_live(monkeypatch):
         types.SimpleNamespace(ableton_project=project),
         raising=False,
     )
-    clock.link = FakeLink()
+    clock.link = UntouchableLink()
     clock.link_enabled = True
 
     clock._notify_tempo_change(150.0)
 
-    assert ("link", 150.0, 123456) in pushed
     assert project.done.wait(2.0)
-    assert ("live", 150.0) in pushed
+    assert pushed == [("live", 150.0)]
+
+
+# ===== Ableton Link timeline =====
+
+class FakeLink:
+    """Stands for a `link.Link` instance in tests."""
+
+    def __init__(self, peers=0):
+        self.enabled = False
+        self.startStopSyncEnabled = False
+        self.peers = peers
+        self.callbacks = {}
+
+    def numPeers(self):
+        return self.peers
+
+    def setTempoCallback(self, callback):
+        self.callbacks["tempo"] = callback
+
+    def setNumPeersCallback(self, callback):
+        self.callbacks["peers"] = callback
+
+    def setStartStopCallback(self, callback):
+        self.callbacks["start_stop"] = callback
+
+
+def make_link_clock(bpm=120.0, peers=0, monkeypatch=None):
+    """A clock switched on a fake Link timeline through sync_to_link()."""
+    link_timelines = []
+
+    def fake_link_timeline(link, quantum):
+        timeline = FakeTimeline(beat0=100.0, time0=time.time(), bpm=bpm)
+        timeline.quantum = quantum
+        link_timelines.append(timeline)
+        return timeline
+
+    fake_link = FakeLink(peers=peers)
+    monkeypatch.setattr(clock_module, "LINK_AVAILABLE", True)
+    monkeypatch.setattr(
+        clock_module, "ableton_link",
+        types.SimpleNamespace(Link=lambda bpm: fake_link), raising=False,
+    )
+    monkeypatch.setattr(clock_module, "LinkTimeline", fake_link_timeline)
+    clock = make_clock(bpm=bpm, timeline=FakeTimeline(beat0=0.0,
+                                                      time0=time.time() - 3.0,
+                                                      bpm=bpm))
+    assert clock.sync_to_link() is True
+    return clock, fake_link, link_timelines[-1]
+
+
+def test_enabling_link_requests_the_current_beat_on_the_link_timeline(monkeypatch, caplog):
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    with caplog.at_level(logging.INFO):
+        clock, fake_link, link_timeline = make_link_clock(
+            bpm=120.0, monkeypatch=monkeypatch
+        )
+
+    assert fake_link.enabled is True
+    assert link_timeline.quantum == clock.bar_length()
+    requests = [c for c in link_timeline.calls if c[0] == "request_beat"]
+    assert len(requests) == 1
+    # Local clock started 3 s ago at 120 bpm: about 6 beats
+    assert requests[0][1] == pytest.approx(6.0, abs=0.1)
+    # The clock now reads its Beat from the Link timeline
+    now = time.time()
+    clock._timing_tick(now)
+    assert clock.now() == pytest.approx(link_timeline.beat_at(now))
+    assert any("Link" in r.message and "->" in r.message
+               for r in caplog.records if r.levelno == logging.INFO)
+
+
+def test_disabling_link_keeps_the_beat_continuous(monkeypatch):
+    clock, fake_link, link_timeline = make_link_clock(monkeypatch=monkeypatch)
+    link_timeline.set_tempo(133.0, time.time())  # tempo set by another peer
+
+    clock.sync_to_link(enabled=False)
+
+    assert fake_link.enabled is False
+    for wall_time in (time.time(), time.time() + 2.0):
+        clock._timing_tick(wall_time)
+        assert clock.now() == pytest.approx(link_timeline.beat_at(wall_time))
+    assert clock.get_bpm() == pytest.approx(133.0)
+
+
+def test_disable_link_is_the_same_as_sync_to_link_false(monkeypatch):
+    clock, fake_link, link_timeline = make_link_clock(monkeypatch=monkeypatch)
+    clock.disable_link()
+    assert fake_link.enabled is False
+    wall_time = time.time() + 1.0
+    clock._timing_tick(wall_time)
+    assert clock.now() == pytest.approx(link_timeline.beat_at(wall_time))
+
+
+def test_external_link_tempo_is_adopted_without_pushing_it_back(monkeypatch):
+    clock, fake_link, link_timeline = make_link_clock(monkeypatch=monkeypatch)
+    link_timeline.calls.clear()
+
+    # Another peer (e.g. Live) changes the tempo: the Link timeline already
+    # follows it, then Link calls the tempo callback from its own thread.
+    link_timeline.bpm = 97.0
+    fake_link.callbacks["tempo"](97.0)
+
+    assert [c for c in link_timeline.calls if c[0] == "set_tempo"] == []
+    assert clock._pending_tempo is None
+    assert clock.get_bpm() == pytest.approx(97.0)
+    assert clock.bpm == pytest.approx(97.0)
+
+
+def test_fixed_tempo_change_with_link_goes_through_the_link_timeline(monkeypatch):
+    clock, fake_link, link_timeline = make_link_clock(monkeypatch=monkeypatch)
+    now = time.time()
+    clock._timing_tick(now)
+    link_timeline.calls.clear()
+    clock.bpm = 140.0
+    target = clock.next_bar()
+    pivot = link_timeline.time_at(target)
+
+    clock._timing_tick(pivot)
+
+    assert [c for c in link_timeline.calls if c[0] == "set_tempo"] == [
+        ("set_tempo", 140.0, pivot)
+    ]
+
+
+@pytest.mark.parametrize("attr", ["link_phase_offset", "link_quantum"])
+def test_removed_link_attributes_warn_and_have_no_effect(attr, monkeypatch, caplog):
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    clock, fake_link, link_timeline = make_link_clock(monkeypatch=monkeypatch)
+    wall_time = time.time()
+    beat_before = link_timeline.beat_at(wall_time)
+
+    with caplog.at_level(logging.WARNING):
+        setattr(clock, attr, 2)
+
+    assert any(attr in r.message for r in caplog.records
+               if r.levelno == logging.WARNING)
+    assert attr not in clock.__dict__
+    assert link_timeline.quantum == clock.bar_length()
+    clock._timing_tick(wall_time)
+    assert clock.now() == pytest.approx(beat_before)
+
+
+def test_link_status_shows_the_sync_state(monkeypatch, capsys):
+    clock, fake_link, link_timeline = make_link_clock(
+        peers=2, monkeypatch=monkeypatch
+    )
+    clock.link_status()
+    out = capsys.readouterr().out
+    for field in ("Enabled", "Tempo", "Beat", "Phase", "Peers", "Meter",
+                  "Lookahead", "midi_offset", "audio_offset"):
+        assert field in out
+    assert "Phase offset" not in out
+    assert "Sync Interval" not in out
+
+
+@pytest.mark.link
+def test_real_link_timeline_round_trip_and_tempo():
+    link = pytest.importorskip("link")
+    from renardo.lib.TempoClock.timeline import LinkTimeline
+
+    instance = link.Link(120.0)
+    instance.enabled = True
+    try:
+        timeline = LinkTimeline(instance, quantum=4.0)
+        timeline.set_tempo(120.0, time.time())
+
+        t = time.time()
+        assert abs(timeline.time_at(timeline.beat_at(t)) - t) < 1e-4
+
+        t1 = time.time()
+        b1 = timeline.beat_at(t1)
+        time.sleep(0.2)
+        t2 = time.time()
+        b2 = timeline.beat_at(t2)
+        rate = (b2 - b1) / (t2 - t1)
+        assert rate == pytest.approx(timeline.tempo() / 60.0, rel=0.05)
+        # The beat follows the wall clock, not an unrelated time base
+        assert timeline.beat_at(time.time()) == pytest.approx(
+            b2 + (time.time() - t2) * 2.0, abs=0.01
+        )
+    finally:
+        instance.enabled = False
