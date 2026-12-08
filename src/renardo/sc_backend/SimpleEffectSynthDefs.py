@@ -60,7 +60,6 @@
 """
 
 import os.path
-from pathlib import Path
 
 from renardo.lib.music_resource import Effect
 from renardo.settings_manager import settings
@@ -102,7 +101,7 @@ class StartSoundEffect(FileEffect):
         FileEffect.__init__(
             self, 
             'startSound', 
-            sccode_path=Path(settings.get_path("PLAY_SCCODE_DIR"))/'startSound.scd'
+            sccode_path=settings.get_path("BUILTIN_SPECIAL_SCCODE_DIR") / "startSound.scd"
         )
         self.load()
 
@@ -115,7 +114,7 @@ class MakeSoundEffect(FileEffect):
         FileEffect.__init__(
             self, 
             'makeSound', 
-            sccode_path=Path(settings.get_path("PLAY_SCCODE_DIR"))/'makeSound.scd'
+            sccode_path=settings.get_path("BUILTIN_SPECIAL_SCCODE_DIR") / "makeSound.scd"
         )
         self.load()
 
