@@ -38,7 +38,9 @@ if settings.get("sc_backend.FORWARD_PORT") and settings.get("sc_backend.FORWARD_
     Server.add_forward(settings.get("sc_backend.FORWARD_ADDRESS"), settings.get("sc_backend.FORWARD_PORT"))
 
 ensure_renardo_samples_directory()
-sample_pack_library = SamplePackLibrary(settings.get_path("SAMPLES_DIR"), [])
+sample_pack_library = SamplePackLibrary(
+    [settings.get_path("SAMPLES_DIR"), settings.get_path("BUILTIN_SAMPLES_DIR")]
+)
 sample_packs = sample_pack_library
 
 # Samples and DefaultSamples just display default samples list (compat with FoxDot print(Samples))

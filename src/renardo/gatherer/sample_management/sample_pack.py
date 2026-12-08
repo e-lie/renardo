@@ -41,8 +41,12 @@ class SamplePack:
 
                 lower_category = category_dir.name.lower()
                 upper_category = category_dir.name.upper()
-                self._categories[lower_category] = SampleCategory(category_dir / 'lower', lower_category)
-                self._categories[upper_category] = SampleCategory(category_dir / 'upper', upper_category)
+                lower_dir = category_dir / 'lower'
+                upper_dir = category_dir / 'upper'
+                if lower_dir.is_dir():
+                    self._categories[lower_category] = SampleCategory(lower_dir, lower_category)
+                if upper_dir.is_dir():
+                    self._categories[upper_category] = SampleCategory(upper_dir, upper_category)
             elif category_dir.is_dir():
                 category = category_dir.name  # The letter/symbol
                 self._categories[category] = SampleCategory(category_dir, category)
