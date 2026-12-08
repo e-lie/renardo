@@ -3,12 +3,15 @@
 # To see what is scheduled to be played.
 print(Clock)
 
-# To see what the latency is
-print(Clock.latency)
+# To see the lookahead (in seconds): how far ahead of a beat its events are
+# computed. It is only a safety margin and does not move the notes in time.
+# Clock.latency is an alias of Clock.lookahead
+print(Clock.lookahead)
 
-# If scheduled events (including #{...} macros) consistently trigger a bit late,
-# anticipate them with a scheduling nudge (in seconds), subtracted from latency:
-Clock.scheduling_nudge = 0.3
+# If the notes of a backend are consistently heard a bit late (or early),
+# move them with an output offset in seconds (negative = earlier):
+Clock.midi_offset = -0.05   # MIDI notes (sent through SuperCollider)
+Clock.audio_offset = 0.0    # SuperCollider sounds
 
 # The clock can schedule anything with a __call__ method using
 # It takes an absolute time clue to schedule a functions

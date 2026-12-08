@@ -92,10 +92,11 @@ Clock.clear()
 
 pit3.beat = now() + 64
 
-## Remarque : si les événements programmés via les macros #{...} (ou directement
-# via Clock.schedule) se déclenchent systématiquement un peu en retard à votre goût,
-# n'essayez pas de compenser en écrivant des choses comme #{Clock.mod(4)-.3} —
-# réglez plutôt une fois pour toutes un nudge de planification, qui anticipe
-# chaque message OSC programmé de ce nombre de secondes :
+## Remarque : si les notes déclenchées via les macros #{...} (ou directement
+# via Clock.schedule) sont systématiquement entendues un peu en retard à votre
+# goût, n'essayez pas de compenser en écrivant des choses comme
+# #{Clock.mod(4)-.3} — réglez plutôt une fois pour toutes l'output offset du
+# backend (en secondes, négatif = plus tôt) :
 
-Clock.scheduling_nudge = 0.3
+Clock.midi_offset = -0.05   # notes MIDI
+Clock.audio_offset = -0.05  # sons de SuperCollider
