@@ -1,7 +1,5 @@
 from datetime import datetime
 from pathlib import Path
-import os
-import shutil
 
 from renardo.settings_manager import settings
 from renardo.gatherer.collection_download import (
@@ -15,40 +13,14 @@ def _write_marker(path: Path) -> None:
         f.write(str(datetime.now()))
 
 
-def _bundled_special_sccode_dir() -> Path:
-    """Special sccode files shipped with the renardo package (no network download needed)."""
-    return settings.get_path("RENARDO_ROOT_PATH") / "sc_backend" / "special_sccode"
-
-
 def is_default_sccode_pack_initialized():
     """Check if the default SuperCollider code pack has been downloaded."""
     return (settings.get_path("SCCODE_LIBRARY") / settings.get("sc_backend.DEFAULT_SCCODE_PACK_NAME") / 'downloaded_at.txt').exists()
 
 
-def is_special_sccode_initialized():
-    """Check if the special SuperCollider code files have been downloaded."""
-    return (settings.get_path("SPECIAL_SCCODE_DIR") / 'downloaded_at.txt').exists()
-
-
 def is_sccode_pack_initialized(pack_name):
     """Check if a specific SuperCollider code pack has been downloaded."""
     return (settings.get_path("SCCODE_LIBRARY") / pack_name / 'downloaded_at.txt').exists()
-
-
-def verify_special_sccode_pack() -> bool:
-    """Verify all bundled special sccode files are present in the user dir.
-
-    Returns True if complete, False if any file is missing.
-    """
-    source_dir = _bundled_special_sccode_dir()
-    special_sccode_dir = settings.get_path("SPECIAL_SCCODE_DIR")
-    if special_sccode_dir is None or not source_dir.exists():
-        return False
-    return all(
-        (special_sccode_dir / source_path.relative_to(source_dir)).exists()
-        for source_path in source_dir.rglob('*')
-        if source_path.is_file()
-    )
 
 
 def verify_sccode_pack(pack_name) -> bool:
@@ -72,39 +44,12 @@ def verify_sccode_pack(pack_name) -> bool:
 
 def backfill_sccode_markers() -> None:
     """Create missing downloaded_at.txt markers for complete sccode packs on disk."""
-    special_dir = settings.get_path("SPECIAL_SCCODE_DIR")
-    if special_dir is not None and not (special_dir / 'downloaded_at.txt').exists() and verify_special_sccode_pack():
-        _write_marker(special_dir)
-
     sccode_library = settings.get_path("SCCODE_LIBRARY")
     if sccode_library is not None:
         pack_name = settings.get("sc_backend.DEFAULT_SCCODE_PACK_NAME")
         pack_dir = sccode_library / pack_name
         if not (pack_dir / 'downloaded_at.txt').exists() and verify_sccode_pack(pack_name):
             _write_marker(pack_dir)
-
-
-def provision_special_sccode_pack(logger=None):
-    """Copy the special SuperCollider code files bundled with renardo into the user dir."""
-    source_dir = _bundled_special_sccode_dir()
-    destination_dir = settings.get_path("SPECIAL_SCCODE_DIR")
-
-    if logger:
-        logger.info(f"Provisioning special sccode from {source_dir}\n")
-
-    try:
-        shutil.copytree(source_dir, destination_dir, dirs_exist_ok=True)
-        _write_marker(destination_dir)
-
-        if logger:
-            logger.info("Special SCLang code provisioned successfully!")
-        return True
-    except Exception as e:
-        error_msg = f"Error provisioning special sccode: {str(e)}"
-        print(error_msg)
-        if logger:
-            logger.error(error_msg)
-        return False
 
 
 def download_sccode_pack(pack_name, logger=None):
