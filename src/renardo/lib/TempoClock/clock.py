@@ -121,6 +121,11 @@ class TempoClock(object):
         self.bpm_start_time = time.time()
         self.bpm_start_beat = 0
 
+        # A fixed tempo change waiting for the timing thread to apply it.
+        # Stored as (target_beat, bpm); it never goes through the scheduling
+        # queue because blocks run one Lookahead before their Beat.
+        self._pending_tempo = None
+
         # The duration to sleep while continually looping
         self.sleep_values = [0.01, 0.001, 0.0001]
         self.sleep_time = 0.0001  # Default to high precision
@@ -525,7 +530,12 @@ class TempoClock(object):
         return item in self.items
 
     def update_tempo_now(self, bpm):
-        """Emergency override for updating tempo immediately (not at next bar)"""
+        """Emergency override for updating tempo immediately (not at next bar).
+
+        Cancels any pending fixed tempo change before pivoting the timeline
+        on the current time.
+        """
+        self._pending_tempo = None
         now = time.time()
         current_beat = self.now()
         self._timeline.set_tempo(float(bpm), now)
@@ -546,6 +556,11 @@ class TempoClock(object):
     def update_tempo(self, bpm):
         """Schedules the BPM change at the next bar
 
+        A fixed tempo change is stored as pending and applied by the timing
+        thread as soon as the real Beat reaches the target (see
+        `_apply_pending_tempo`). A tempo TimeVar keeps its historical path and
+        is scheduled in the queue at the next bar.
+
         Returns the beat and start time of the next change.
         This ensures tempo changes happen at musically sensible moments.
         """
@@ -554,6 +569,28 @@ class TempoClock(object):
         except AssertionError as err:
             raise ValueError(err)
 
+        if isinstance(bpm, TimeVar):
+            # A tempo TimeVar is not a fixed change: keep the existing
+            # scheduling path (a Link tempo driver is a later ticket).
+            self._pending_tempo = None
+            return self._schedule_timevar_tempo(bpm)
+
+        target_beat = self.next_bar()
+        old_bpm = self.get_bpm()
+        # Time of the target Beat with the old tempo (the pending change is
+        # not in the timeline yet).
+        target_time = self._timeline.time_at(target_beat)
+        # Only one pending change at a time: the latest write replaces the
+        # previous one.
+        self._pending_tempo = (target_beat, float(bpm))
+        logger.debug(
+            "Tempo change recorded: beat=%.3f old_bpm=%.2f new_bpm=%.2f",
+            target_beat, old_bpm, float(bpm),
+        )
+        return target_beat, target_time
+
+    def _schedule_timevar_tempo(self, bpm):
+        """Schedules a tempo TimeVar at the next bar (historical path)."""
         next_bar = self.next_bar()
         bpm_start_time = self.time_at(next_bar)
         bpm_start_beat = next_bar
@@ -563,39 +600,75 @@ class TempoClock(object):
             object.__setattr__(self, "bpm", bpm)
             self.last_now_call = self.bpm_start_time = bpm_start_time
             self.bpm_start_beat = bpm_start_beat
-            # Pivot the timeline exactly on the target Beat so the Beat stays
-            # continuous and the lookahead window is timestamped correctly.
-            self._timeline.set_tempo(float(bpm), bpm_start_time)
-
-            # Push tempo to Ableton Link if enabled
-            if self.link_enabled and self.link is not None:
-                try:
-                    session = self.link.captureSessionState()
-                    link_time = self.link.clock().micros()
-                    session.setTempo(bpm, link_time)
-                    self.link.commitSessionState(session)
-                    if self.debugging:
-                        print(f"[Link] Pushed tempo to Link: {bpm:.2f} BPM")
-                except Exception as e:
-                    print(f"[Link] Error pushing tempo: {e}")
-
-            # Also push tempo to Ableton Live directly if ableton backend is enabled
-            from renardo.settings_manager import settings
-            if settings.get("ableton_backend.ABLETON_BACKEND_ENABLED"):
-                try:
-                    from renardo import runtime
-                    if hasattr(runtime, 'ableton_project') and runtime.ableton_project is not None:
-                        runtime.ableton_project.change_ableton_bpm(bpm)
-                        if self.debugging:
-                            print(f"[Ableton] Pushed tempo to Ableton Live: {bpm:.2f} BPM")
-                except Exception as e:
-                    if self.debugging:
-                        print(f"[Ableton] Error pushing tempo: {e}")
+            self._notify_tempo_change(bpm)
 
         # Schedule tempo change for next bar
         self.schedule(func, next_bar, is_priority=True)
 
         return bpm_start_beat, bpm_start_time
+
+    def _apply_pending_tempo(self, beat):
+        """Applies the pending fixed tempo change once `beat` reaches it.
+
+        The pivot is the time of the target Beat computed with the old tempo,
+        so the Beat stays continuous and the change lands exactly on the
+        target Beat even though blocks are computed one Lookahead earlier.
+        """
+        pending = self._pending_tempo
+        if pending is None:
+            return
+
+        target_beat, bpm = pending
+        if beat < target_beat:
+            return
+
+        old_bpm = self.get_bpm()
+        pivot = self._timeline.time_at(target_beat)
+        self._timeline.set_tempo(float(bpm), pivot)
+        self._pending_tempo = None
+        object.__setattr__(self, "bpm", bpm)
+        self.last_now_call = self.bpm_start_time = pivot
+        self.bpm_start_beat = target_beat
+        logger.debug(
+            "Tempo change applied: beat=%.3f old_bpm=%.2f new_bpm=%.2f",
+            target_beat, old_bpm, float(bpm),
+        )
+        self._notify_tempo_change(bpm)
+
+    def _notify_tempo_change(self, bpm):
+        """Pushes a newly applied tempo to Link and to Ableton Live."""
+        # Push tempo to Ableton Link if enabled
+        if self.link_enabled and self.link is not None:
+            try:
+                session = self.link.captureSessionState()
+                link_time = self.link.clock().micros()
+                session.setTempo(float(bpm), link_time)
+                self.link.commitSessionState(session)
+                logger.debug("[Link] Pushed tempo to Link: %s", bpm)
+            except Exception as e:
+                logger.warning("[Link] Error pushing tempo: %s", e)
+
+        # Also push tempo to Ableton Live directly if the ableton backend is
+        # enabled. The push goes through OSC and could block, so keep it off
+        # the timing thread.
+        if settings.get("ableton_backend.ABLETON_BACKEND_ENABLED"):
+            threading.Thread(
+                target=self._push_tempo_to_live,
+                args=(bpm,),
+                name="TempoClock-PushTempoToLive",
+                daemon=True,
+            ).start()
+
+    def _push_tempo_to_live(self, bpm):
+        """Pushes a tempo to the Ableton Live backend, if available."""
+        try:
+            from renardo import runtime
+            project = getattr(runtime, "ableton_project", None)
+            if project is not None:
+                project.change_ableton_bpm(bpm)
+                logger.debug("[Ableton] Pushed tempo to Ableton Live: %s", bpm)
+        except Exception as e:
+            logger.debug("[Ableton] Error pushing tempo: %s", e)
 
 
     def swing(self, amount=0.1):
@@ -746,7 +819,17 @@ class TempoClock(object):
         return time.time() + float(self.nudge) + float(self.hard_nudge)
 
     def time_at(self, beat):
-        """ Returns the wall time (Sounding time) at which `beat` is reached """
+        """ Returns the wall time (Sounding time) at which `beat` is reached
+
+        While a fixed tempo change is pending, Beats after its target already
+        use the new tempo. This keeps events computed in the Lookahead window
+        just before the change timestamped correctly.
+        """
+        pending = self._pending_tempo
+        if pending is not None and beat > pending[0]:
+            target_beat, bpm = pending
+            target_time = self._timeline.time_at(target_beat)
+            return target_time + (beat - target_beat) * 60.0 / bpm
         return self._timeline.time_at(beat)
 
     def get_time_at_beat(self, beat):
@@ -865,6 +948,10 @@ class TempoClock(object):
     def _timing_tick(self, now):
         """Single iteration of the timing loop, driven by `now` (wall time)."""
         beat = self._update_beat(now)
+
+        # Apply a pending fixed tempo change on the real Beat, exactly on its
+        # target Beat (never through the scheduling queue).
+        self._apply_pending_tempo(beat)
 
         # === ABLETON LINK SYNC AT EACH BEAT ===
         # Sync with Link at every integer beat (not periodically)
