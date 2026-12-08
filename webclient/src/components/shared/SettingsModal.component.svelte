@@ -5,6 +5,7 @@
   import VimModeToggle from '../editor/children/VimModeToggle.component.svelte';
   import AutoSaveToggle from '../editor/children/AutoSaveToggle.component.svelte';
   import HydraBackgroundToggle from '../editor/children/HydraBackgroundToggle.component.svelte';
+  import SuggestFoxdotResourcesToggle from '../editor/children/SuggestFoxdotResourcesToggle.component.svelte';
   import FontFamilySelector from '../editor/children/FontFamilySelector.component.svelte';
   import FontSizeSelector from '../editor/children/FontSizeSelector.component.svelte';
   import LineHeightSelector from '../editor/children/LineHeightSelector.component.svelte';
@@ -89,6 +90,7 @@
           <VimModeToggle />
           <AutoSaveToggle />
           <HydraBackgroundToggle />
+          <SuggestFoxdotResourcesToggle />
         {:else if activeTab === 'layout'}
           <LayoutConfigTab />
         {/if}
