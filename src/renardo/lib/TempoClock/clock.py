@@ -454,13 +454,16 @@ class TempoClock(object):
         )
 
     def link_status(self):
-        """Displays the current Ableton Link synchronization state."""
-        if not LINK_AVAILABLE:
-            print("Ableton Link is not available (LinkPython-extern not installed)")
-            return
+        """Displays the current Ableton Link synchronization state.
 
+        The clock fields (meter, lookahead, output offsets, tempo driver) are
+        shown even when LinkPython is not installed, only the Link-specific
+        fields then read as unavailable.
+        """
         try:
-            enabled = bool(self.link_enabled and self.link is not None)
+            enabled = bool(
+                LINK_AVAILABLE and self.link_enabled and self.link is not None
+            )
             timeline = self._timeline
             now = time.time()
             beat = timeline.beat_at(now)
@@ -470,6 +473,8 @@ class TempoClock(object):
             peers = self.link.numPeers() if enabled else 0
 
             print("=== Ableton Link Status ===")
+            if not LINK_AVAILABLE:
+                print("Available: no (LinkPython-extern not installed)")
             print(f"Enabled: {enabled}")
             print(f"Tempo: {timeline.tempo():.2f} BPM")
             print(f"Beat: {beat:.2f}")
