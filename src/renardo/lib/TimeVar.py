@@ -6,6 +6,7 @@ TODO: using __call__ -> go through getattribute and check instead of already hav
 """
 
 from time import time
+import copy as _copy
 import math
 
 from renardo.lib.Patterns import *
@@ -240,6 +241,22 @@ class TimeVar(object):
 
     def copy(self):
         new = var(self.values, self.dur, bpm=self.bpm)
+        return new
+
+    def independent_copy(self):
+        """ Returns a copy sharing values and durations but with its own
+            position state, reset so the next `now(beat)` is evaluated from
+            scratch. Evaluating it never moves the position of `self`. """
+        new = _copy.copy(self)
+        new.current_value = None
+        new.current_index = 0
+        new.next_value    = None
+        new.next_time     = 0
+        new.prev_time     = 0
+        new.next_index    = 0
+        new.proportion    = 0
+        new.__accessed    = False
+        new.__inf_index   = None
         return new
 
     def get_durs(self):

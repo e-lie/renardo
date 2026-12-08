@@ -665,6 +665,41 @@ def test_stepped_tempo_timevar_pushes_exactly_when_the_value_changes(monkeypatch
     assert len(clock.scheduling_queue) == 0
 
 
+def test_stepped_tempo_is_not_pushed_early_when_blocks_read_it_ahead(monkeypatch):
+    """Blocks read Clock.bpm at their Beat, one Lookahead before the real
+    Beat (players do `float(Clock.bpm)`); the driver must still push the
+    step exactly on its Beat."""
+    from renardo.lib.TimeVar import var
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+    tempo = var([120, 140], 4)
+    clock.bpm = tempo
+
+    pushes = []
+    beat = 8.0
+    while beat < 17.0:
+        float(tempo.now(beat + 0.5))  # a block computed half a beat ahead
+        before = len(set_tempo_calls(link_timeline))
+        clock._timing_tick(tick_time(link_timeline, beat))
+        if len(set_tempo_calls(link_timeline)) > before:
+            pushes.append((beat, set_tempo_calls(link_timeline)[-1][1]))
+        beat += 0.125
+
+    assert pushes == [(8.0, 120.0), (12.0, 140.0), (16.0, 120.0)]
+
+
+def test_tempo_timevar_updated_in_place_is_followed(monkeypatch):
+    from renardo.lib.TimeVar import var
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+    tempo = var([120, 140], 4)
+    clock.bpm = tempo
+    tick_at_beats(clock, link_timeline, [8.0, 9.0])
+
+    tempo.update([90, 95], 4)  # what `var.name = var(...)` does
+    tick_at_beats(clock, link_timeline, [9.5])
+
+    assert set_tempo_calls(link_timeline)[-1][1] == 90.0
+
+
 def test_continuous_tempo_timevar_is_sampled_every_link_tempo_period(monkeypatch):
     from renardo.lib.TimeVar import linvar
     clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=90.0)

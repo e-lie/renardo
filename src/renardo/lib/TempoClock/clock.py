@@ -47,6 +47,11 @@ class TempoDriver(object):
 
     def __init__(self, timevar, start_beat):
         self.timevar = timevar
+        # A TimeVar only moves its position forward. Blocks evaluate
+        # `Clock.bpm` at their Beat, one Lookahead before the real Beat
+        # (players read `float(Clock.bpm)`), which would make the driver see
+        # the next step early. The driver evaluates its own copy instead.
+        self._evaluated = timevar.independent_copy()
         self.continuous = isinstance(timevar, linvar)
         self.start_beat = float(start_beat)
         self.last_value = None       # last value sent to Link
@@ -54,6 +59,15 @@ class TempoDriver(object):
         # Set by the Link tempo callback (another peer changed the tempo),
         # handled by the next timing tick.
         self.force_push = False
+
+    def value_at(self, beat):
+        """Value of the tempo TimeVar at the real `beat`."""
+        source = self.timevar
+        evaluated = self._evaluated
+        if evaluated.values is not source.values or evaluated.dur is not source.dur:
+            # Updated in place (e.g. `var.name = var(...)`)
+            evaluated = self._evaluated = source.independent_copy()
+        return float(evaluated.now(beat))
 
     @property
     def kind(self):
@@ -702,7 +716,7 @@ class TempoClock(object):
         timeline = self._timeline
         if driver.force_push:
             driver.force_push = False
-            value = float(driver.timevar.now(beat))
+            value = driver.value_at(beat)
             timeline.set_tempo(value, now)
             driver.last_value = value
             if driver.continuous:
@@ -713,7 +727,7 @@ class TempoClock(object):
         if driver.continuous:
             if driver.next_push_beat is not None and beat < driver.next_push_beat:
                 return
-            value = float(driver.timevar.now(beat))
+            value = driver.value_at(beat)
             if abs(value - timeline.tempo()) > TEMPO_EPSILON:
                 timeline.set_tempo(value, now)
                 driver.last_value = value
@@ -731,7 +745,7 @@ class TempoClock(object):
                 next_push = beat + self.link_tempo_period
             driver.next_push_beat = next_push
         else:
-            value = float(driver.timevar.now(beat))
+            value = driver.value_at(beat)
             if driver.last_value is None or value != driver.last_value:
                 timeline.set_tempo(value, now)
                 driver.last_value = value
