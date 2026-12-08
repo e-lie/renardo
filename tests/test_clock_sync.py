@@ -613,6 +613,220 @@ def test_disabling_link_applies_a_pending_meter_at_once(monkeypatch):
     assert [c for c in link_timeline.calls if c[0] == "set_quantum"] == []
 
 
+# ===== Tempo TimeVar driven through Link =====
+
+def link_clock_with_tempo(monkeypatch, bpm=100.0):
+    """A Link clock at a known Beat (5.0 at wall time 1000.0) and tempo."""
+    clock, link_timeline = link_clock_at_known_beat(monkeypatch)
+    link_timeline.bpm = float(bpm)
+    TimeVar.set_clock(clock)
+    return clock, link_timeline
+
+
+def set_tempo_calls(timeline):
+    return [c for c in timeline.calls if c[0] == "set_tempo"]
+
+
+def tick_time(timeline, beat):
+    """Wall time of a timing tick just after `beat` (ticks land after it)."""
+    return timeline.time_at(beat) + 1e-6
+
+
+def tick_at_beats(clock, timeline, beats):
+    for beat in beats:
+        clock._timing_tick(tick_time(timeline, beat))
+
+
+def test_stepped_tempo_timevar_pushes_exactly_when_the_value_changes(monkeypatch):
+    from renardo.lib.TimeVar import var
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+
+    clock.bpm = var([120, 140], 4)  # driver starts at the next bar: Beat 8
+
+    assert len(clock.scheduling_queue) == 0  # never through the queue
+    tick_at_beats(clock, link_timeline, [5.5, 6.0, 7.0, 7.999])
+    assert set_tempo_calls(link_timeline) == []
+
+    pushes = []
+    beat = 8.0
+    while beat < 20.0:
+        wall_time = tick_time(link_timeline, beat)
+        before = len(set_tempo_calls(link_timeline))
+        clock._timing_tick(wall_time)
+        if len(set_tempo_calls(link_timeline)) > before:
+            call = set_tempo_calls(link_timeline)[-1]
+            assert call[2] == wall_time  # pivot on the tick of the step
+            pushes.append((round(beat, 3), call[1]))
+        beat += 0.125
+
+    # One push per step, on the first tick of the step, never in between
+    assert pushes == [(8.0, 120.0), (12.0, 140.0), (16.0, 120.0)]
+    assert clock.get_bpm() == pytest.approx(120.0)
+    assert len(clock.scheduling_queue) == 0
+
+
+def test_continuous_tempo_timevar_is_sampled_every_link_tempo_period(monkeypatch):
+    from renardo.lib.TimeVar import linvar
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=90.0)
+    clock.link_tempo_period = 2
+
+    clock.bpm = linvar([100, 140], 16)  # driver starts at Beat 8
+
+    pushed_beats = []
+    beat = 7.0
+    while beat < 20.0:
+        before = len(set_tempo_calls(link_timeline))
+        clock._timing_tick(tick_time(link_timeline, beat))
+        if len(set_tempo_calls(link_timeline)) > before:
+            pushed_beats.append(round(beat, 3))
+        beat += 0.0625
+
+    assert pushed_beats == [8.0, 10.0, 12.0, 14.0, 16.0, 18.0]
+    # Each push is the TimeVar value at the Beat of the push
+    values = [c[1] for c in set_tempo_calls(link_timeline)]
+    assert values == pytest.approx([120.0, 125.0, 130.0, 135.0, 140.0, 135.0])
+    assert len(clock.scheduling_queue) == 0
+
+
+def test_link_tempo_period_is_read_live_and_rejects_non_positive_values(
+        monkeypatch, caplog):
+    from renardo.lib.TimeVar import linvar
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=90.0)
+    assert clock.link_tempo_period == 1
+
+    with caplog.at_level(logging.WARNING):
+        clock.link_tempo_period = 0
+    assert clock.link_tempo_period == 1
+    assert any("link_tempo_period" in r.message for r in caplog.records
+               if r.levelno == logging.WARNING)
+
+    def pushed_beats(beats):
+        result = []
+        for beat in beats:
+            before = len(set_tempo_calls(link_timeline))
+            clock._timing_tick(tick_time(link_timeline, beat))
+            if len(set_tempo_calls(link_timeline)) > before:
+                result.append(beat)
+        return result
+
+    clock.bpm = linvar([100, 140], 16)
+    assert pushed_beats([8.0, 8.5, 9.0]) == [8.0, 9.0]  # every beat
+
+    clock.link_tempo_period = 4
+    # Beat 10 was already due with the old period, then every 4 beats
+    assert pushed_beats([10.0, 11.0, 12.0, 13.0, 14.0, 15.0]) == [10.0, 14.0]
+
+
+def test_external_tempo_is_overwritten_while_a_tempo_timevar_is_active(
+        monkeypatch, caplog):
+    from renardo.lib.TimeVar import var
+    monkeypatch.setattr(clock_module.logger, "propagate", True)
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+    fake_link = clock.link
+    clock.bpm = var([120, 140], 4)
+    tick_at_beats(clock, link_timeline, [8.0, 9.0])
+    link_timeline.calls.clear()
+
+    # Live changes the tempo: Link already follows it, then calls back from
+    # its own thread. Nothing is sent from the callback itself.
+    wall_time = link_timeline.time_at(9.5)
+    link_timeline.set_tempo(97.0, wall_time)
+    link_timeline.calls.clear()
+    with caplog.at_level(logging.INFO):
+        fake_link.callbacks["tempo"](97.0)
+    assert set_tempo_calls(link_timeline) == []
+    assert any("overwrit" in r.message for r in caplog.records
+               if r.levelno == logging.INFO)
+
+    # The next tick sends the TimeVar value back
+    next_tick = wall_time + 0.001
+    clock._timing_tick(next_tick)
+    assert set_tempo_calls(link_timeline) == [("set_tempo", 120.0, next_tick)]
+    assert clock.get_bpm() == pytest.approx(120.0)
+
+    clock._timing_tick(next_tick + 0.001)
+    assert len(set_tempo_calls(link_timeline)) == 1
+
+
+def test_own_tempo_push_echoed_by_link_is_not_treated_as_external(monkeypatch):
+    from renardo.lib.TimeVar import var
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+    clock.bpm = var([120, 140], 4)
+    tick_at_beats(clock, link_timeline, [8.0])
+    link_timeline.calls.clear()
+
+    clock.link.callbacks["tempo"](120.0)  # Link reports our own push
+    tick_at_beats(clock, link_timeline, [8.5])
+    assert set_tempo_calls(link_timeline) == []
+
+
+def test_external_tempo_is_adopted_without_a_tempo_timevar(monkeypatch):
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+
+    link_timeline.bpm = 97.0
+    clock.link.callbacks["tempo"](97.0)
+    tick_at_beats(clock, link_timeline, [6.0, 7.0])
+
+    assert set_tempo_calls(link_timeline) == []
+    assert clock.get_bpm() == pytest.approx(97.0)
+
+
+def test_writing_a_number_stops_the_tempo_timevar(monkeypatch):
+    from renardo.lib.TimeVar import var
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+    clock.bpm = var([120, 140], 4)
+    tick_at_beats(clock, link_timeline, [8.0, 9.0])
+    assert set_tempo_calls(link_timeline)[-1][1] == 120.0
+
+    clock.bpm = 120  # fixed change at the next bar (Beat 12)
+    link_timeline.calls.clear()
+    tick_at_beats(clock, link_timeline, [12.0, 13.0, 16.0, 17.0, 20.0])
+
+    # Only the fixed change, the TimeVar step at Beat 12 is never sent
+    assert [c[1] for c in set_tempo_calls(link_timeline)] == [120.0]
+    assert clock.bpm == 120
+
+    # An external tempo is adopted again
+    link_timeline.bpm = 97.0
+    clock.link.callbacks["tempo"](97.0)
+    tick_at_beats(clock, link_timeline, [21.0])
+    assert [c[1] for c in set_tempo_calls(link_timeline)] == [120.0]
+
+
+def test_disabling_link_stops_the_driver_and_keeps_the_timevar(monkeypatch):
+    from renardo.lib.TimeVar import var
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+    # disable_link() reads the real wall time: anchor on it
+    link_timeline.time0 = time.time()
+    tempo = var([120, 140], 4)
+    clock.bpm = tempo
+    tick_at_beats(clock, link_timeline, [8.0])
+
+    clock.sync_to_link(enabled=False)
+    link_timeline.calls.clear()
+    tick_at_beats(clock, link_timeline, [12.0, 16.0])
+
+    assert set_tempo_calls(link_timeline) == []
+    assert clock.bpm is tempo
+
+
+def test_link_status_shows_the_tempo_driver(monkeypatch, capsys):
+    from renardo.lib.TimeVar import linvar
+    clock, link_timeline = link_clock_with_tempo(monkeypatch, bpm=100.0)
+
+    clock.link_status()
+    assert "TimeVar tempo driver: inactive" in capsys.readouterr().out
+
+    clock.link_tempo_period = 2
+    clock.bpm = linvar([100, 140], 16)
+    clock.link_status()
+    out = capsys.readouterr().out
+    assert "TimeVar tempo driver: active" in out
+    assert "continuous" in out
+    assert "link_tempo_period=2" in out
+
+
 @pytest.mark.link
 def test_real_link_timeline_round_trip_and_tempo():
     link = pytest.importorskip("link")
