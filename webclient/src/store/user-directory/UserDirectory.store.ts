@@ -130,7 +130,6 @@ export function useUserDirectoryStore(): UserDirectoryStoreInterface {
         }
       } else if (!entry.is_directory) {
         // Handle file click (could load in editor, etc.)
-        console.log('File clicked:', entry.path)
       }
     },
 

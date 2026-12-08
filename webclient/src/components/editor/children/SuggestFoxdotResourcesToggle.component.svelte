@@ -1,35 +1,19 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { apiClient } from '../../../api-client/rest/api';
-  import { logger } from '../../../services/logger.service';
   import { useI18nStore } from '../../../store/i18n/I18n.store';
+  import { useInitializationStore } from '../../../store/initialization/Initialization.store';
 
   const { getters: i18nGetters } = useI18nStore();
   const { translate } = i18nGetters;
 
-  let suggestFoxdotResources = $state(true);
-  let loaded = $state(false);
+  const { actions, getters } = useInitializationStore();
+  const { suggestFoxdotResources } = getters;
+
   let saving = $state(false);
 
-  onMount(async () => {
-    try {
-      const response = await apiClient.get('/api/init/status');
-      suggestFoxdotResources = response.suggest_foxdot_resources ?? true;
-    } catch (error) {
-      logger.error('SuggestFoxdotResourcesToggle', 'Failed to load suggestion setting', error);
-    } finally {
-      loaded = true;
-    }
-  });
-
   async function toggleSuggestion() {
-    const enabled = !suggestFoxdotResources;
     saving = true;
     try {
-      const response = await apiClient.post('/api/init/suggestion', { enabled });
-      suggestFoxdotResources = response.suggest_foxdot_resources ?? enabled;
-    } catch (error) {
-      logger.error('SuggestFoxdotResourcesToggle', 'Failed to save suggestion setting', error);
+      await actions.setSuggestionEnabled(!$suggestFoxdotResources);
     } finally {
       saving = false;
     }
@@ -44,8 +28,8 @@
     <input
       type="checkbox"
       class="toggle"
-      checked={suggestFoxdotResources}
-      disabled={!loaded || saving}
+      checked={$suggestFoxdotResources}
+      disabled={saving}
       onchange={toggleSuggestion}
     />
   </label>

@@ -77,13 +77,17 @@ export function useInitializationStore(): InitializationStoreInterface {
       writableInitStore.update(s => ({ ...s, suggestionDismissedForSession: true }))
     },
 
-    disableSuggestion: async () => {
+    setSuggestionEnabled: async (enabled: boolean) => {
       try {
-        await apiClient.post('/api/init/suggestion', { enabled: false })
-        writableInitStore.update(s => ({ ...s, suggestFoxdotResources: false }))
+        await apiClient.post('/api/init/suggestion', { enabled })
+        writableInitStore.update(s => ({ ...s, suggestFoxdotResources: enabled }))
       } catch (error) {
-        logger.error('InitializationStore', 'Failed to disable FoxDot resources suggestion', error)
+        logger.error('InitializationStore', 'Failed to update FoxDot resources suggestion', error)
       }
+    },
+
+    disableSuggestion: async () => {
+      await actions.setSuggestionEnabled(false)
     },
 
     subscribeToWebSocket: (wsStore: any) => {
@@ -128,6 +132,7 @@ export function useInitializationStore(): InitializationStoreInterface {
   const downloadError = derived(writableInitStore, $s => $s.downloadError)
   const initLogs = derived(writableInitStore, $s => $s.initLogs)
   const hasAllResources = derived(writableInitStore, $s => $s.samplesInitialized && $s.sccodeInitialized)
+  const suggestFoxdotResources = derived(writableInitStore, $s => $s.suggestFoxdotResources)
   const shouldSuggestFoxdotResources = derived(
     writableInitStore,
     $s =>
@@ -147,6 +152,7 @@ export function useInitializationStore(): InitializationStoreInterface {
     downloadError,
     initLogs,
     hasAllResources,
+    suggestFoxdotResources,
     shouldSuggestFoxdotResources
   }
 
