@@ -81,17 +81,18 @@ export const translations = {
     initUserDirSelectButton: 'Select This Folder',
     initUserDirCurrentSelection: 'Selected folder:',
 
-    // Init - Resources Modal
-    initResourcesTitle: 'Missing Resources',
-    initResourcesDescription: 'The following resources are needed to use Renardo. Download them now?',
-    initSamplesLabel: 'Default Sample Pack',
-    initSccodeLabel: 'SuperCollider Sound Library',
-    initDownloadButton: 'Download Missing Resources',
-    initDownloadingTitle: 'Downloading...',
-    initDownloadCompleteTitle: 'Download Complete',
-    initDownloadErrorTitle: 'Download Error',
-    initSkipButton: 'Skip for now',
-    initDownloadLogs: 'Download logs'
+    // FoxDot resources suggestion
+    'foxdotSuggestion.title': 'Get the full FoxDot sound library?',
+    'foxdotSuggestion.body': 'Renardo currently uses only its built-in sounds. Download the FoxDot resources to get the full sample library and instruments.',
+    'foxdotSuggestion.samples': 'FoxDot default sample pack (~22 MB)',
+    'foxdotSuggestion.synthdefs': 'FoxDot core synthdefs (~70 instruments)',
+    'foxdotSuggestion.download': 'Download',
+    'foxdotSuggestion.later': 'Later',
+    'foxdotSuggestion.never': 'Don\'t suggest again',
+    'foxdotSuggestion.downloading': 'Downloading...',
+    'foxdotSuggestion.restart': 'Download complete. Restart Renardo to use the new resources.',
+    'foxdotSuggestion.error': 'The download failed.',
+    'foxdotSuggestion.retry': 'Retry'
   },
   fr: {
     // Settings
@@ -173,17 +174,18 @@ export const translations = {
     initUserDirSelectButton: 'Sélectionner ce dossier',
     initUserDirCurrentSelection: 'Dossier sélectionné :',
 
-    // Init - Resources Modal
-    initResourcesTitle: 'Ressources manquantes',
-    initResourcesDescription: 'Les ressources suivantes sont nécessaires pour utiliser Renardo. Les télécharger maintenant ?',
-    initSamplesLabel: 'Pack de samples par défaut',
-    initSccodeLabel: 'Bibliothèque sonore SuperCollider',
-    initDownloadButton: 'Télécharger les ressources manquantes',
-    initDownloadingTitle: 'Téléchargement...',
-    initDownloadCompleteTitle: 'Téléchargement terminé',
-    initDownloadErrorTitle: 'Erreur de téléchargement',
-    initSkipButton: 'Ignorer pour l\'instant',
-    initDownloadLogs: 'Logs de téléchargement'
+    // FoxDot resources suggestion
+    'foxdotSuggestion.title': 'Obtenir la bibliothèque sonore FoxDot complète ?',
+    'foxdotSuggestion.body': 'Renardo utilise actuellement uniquement ses sons intégrés. Téléchargez les ressources FoxDot pour obtenir la bibliothèque de samples et les instruments complets.',
+    'foxdotSuggestion.samples': 'Pack de samples FoxDot par défaut (~22 Mo)',
+    'foxdotSuggestion.synthdefs': 'Synthdefs de base FoxDot (~70 instruments)',
+    'foxdotSuggestion.download': 'Télécharger',
+    'foxdotSuggestion.later': 'Plus tard',
+    'foxdotSuggestion.never': 'Ne plus suggérer',
+    'foxdotSuggestion.downloading': 'Téléchargement...',
+    'foxdotSuggestion.restart': 'Téléchargement terminé. Redémarrez Renardo pour utiliser les nouvelles ressources.',
+    'foxdotSuggestion.error': 'Le téléchargement a échoué.',
+    'foxdotSuggestion.retry': 'Réessayer'
   },
   es: {
     // Settings
@@ -265,17 +267,18 @@ export const translations = {
     initUserDirSelectButton: 'Seleccionar esta carpeta',
     initUserDirCurrentSelection: 'Carpeta seleccionada:',
 
-    // Init - Resources Modal
-    initResourcesTitle: 'Recursos faltantes',
-    initResourcesDescription: 'Los siguientes recursos son necesarios para usar Renardo. ¿Descargarlos ahora?',
-    initSamplesLabel: 'Pack de muestras predeterminado',
-    initSccodeLabel: 'Biblioteca de sonidos SuperCollider',
-    initDownloadButton: 'Descargar recursos faltantes',
-    initDownloadingTitle: 'Descargando...',
-    initDownloadCompleteTitle: 'Descarga completa',
-    initDownloadErrorTitle: 'Error de descarga',
-    initSkipButton: 'Omitir por ahora',
-    initDownloadLogs: 'Registros de descarga'
+    // FoxDot resources suggestion
+    'foxdotSuggestion.title': '¿Obtener la biblioteca de sonidos FoxDot completa?',
+    'foxdotSuggestion.body': 'Renardo usa actualmente solo sus sonidos integrados. Descarga los recursos de FoxDot para obtener la biblioteca de muestras y los instrumentos completos.',
+    'foxdotSuggestion.samples': 'Pack de muestras FoxDot predeterminado (~22 MB)',
+    'foxdotSuggestion.synthdefs': 'Synthdefs básicos de FoxDot (~70 instrumentos)',
+    'foxdotSuggestion.download': 'Descargar',
+    'foxdotSuggestion.later': 'Más tarde',
+    'foxdotSuggestion.never': 'No volver a sugerir',
+    'foxdotSuggestion.downloading': 'Descargando...',
+    'foxdotSuggestion.restart': 'Descarga completa. Reinicia Renardo para usar los nuevos recursos.',
+    'foxdotSuggestion.error': 'La descarga falló.',
+    'foxdotSuggestion.retry': 'Reintentar'
   },
   de: {
     // Settings
@@ -357,17 +360,18 @@ export const translations = {
     initUserDirSelectButton: 'Diesen Ordner auswählen',
     initUserDirCurrentSelection: 'Ausgewählter Ordner:',
 
-    // Init - Resources Modal
-    initResourcesTitle: 'Fehlende Ressourcen',
-    initResourcesDescription: 'Die folgenden Ressourcen werden für Renardo benötigt. Jetzt herunterladen?',
-    initSamplesLabel: 'Standard-Sample-Paket',
-    initSccodeLabel: 'SuperCollider-Klangbibliothek',
-    initDownloadButton: 'Fehlende Ressourcen herunterladen',
-    initDownloadingTitle: 'Wird heruntergeladen...',
-    initDownloadCompleteTitle: 'Download abgeschlossen',
-    initDownloadErrorTitle: 'Download-Fehler',
-    initSkipButton: 'Vorerst überspringen',
-    initDownloadLogs: 'Download-Protokoll'
+    // FoxDot resources suggestion
+    'foxdotSuggestion.title': 'Die vollständige FoxDot-Klangbibliothek erhalten?',
+    'foxdotSuggestion.body': 'Renardo verwendet derzeit nur die integrierten Klänge. Lade die FoxDot-Ressourcen herunter, um die vollständige Sample-Bibliothek und die Instrumente zu erhalten.',
+    'foxdotSuggestion.samples': 'FoxDot-Standard-Sample-Paket (~22 MB)',
+    'foxdotSuggestion.synthdefs': 'FoxDot-Core-Synthdefs (~70 Instrumente)',
+    'foxdotSuggestion.download': 'Herunterladen',
+    'foxdotSuggestion.later': 'Später',
+    'foxdotSuggestion.never': 'Nicht mehr vorschlagen',
+    'foxdotSuggestion.downloading': 'Wird heruntergeladen...',
+    'foxdotSuggestion.restart': 'Download abgeschlossen. Starte Renardo neu, um die neuen Ressourcen zu verwenden.',
+    'foxdotSuggestion.error': 'Der Download ist fehlgeschlagen.',
+    'foxdotSuggestion.retry': 'Erneut versuchen'
   }
 } as const
 
