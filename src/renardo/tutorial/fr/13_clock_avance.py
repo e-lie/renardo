@@ -3,13 +3,15 @@
 # Pour voir ce qui est programmé pour être joué.
 print(Clock)
 
-# Pour voir quelle est la latence
-print(Clock.latency)
+# Pour voir le lookahead (en secondes) : l'avance avec laquelle les évènements
+# d'un beat sont calculés. Ce n'est qu'une marge de sécurité, il ne déplace pas
+# les notes. Clock.latency est un alias de Clock.lookahead
+print(Clock.lookahead)
 
-# Si les événements programmés (y compris les macros #{...}) se déclenchent
-# systématiquement un peu en retard, on peut les anticiper avec un nudge
-# de planification (en secondes), soustrait de la latence :
-Clock.scheduling_nudge = 0.3
+# Si les notes d'un backend sont systématiquement entendues un peu en retard
+# (ou en avance), décalez-les avec un output offset en secondes (négatif = plus tôt) :
+Clock.midi_offset = -0.05   # notes MIDI (envoyées via SuperCollider)
+Clock.audio_offset = 0.0    # sons de SuperCollider
 
 # Le Clock peut programmer tout objet possédant une méthode __call__ en utilisant
 # Il prend un repère de temps absolu pour programmer une fonction
