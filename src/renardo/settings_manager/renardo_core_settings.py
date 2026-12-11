@@ -11,6 +11,8 @@ settings.set_defaults_from_dict({
         "STARTUP_FILE_NAME": "default.py",
         "DEFAULT_LOG_LEVEL": "WARNING",
         "SUGGEST_FOXDOT_RESOURCES": True,
+        "MIDI_OUTPUT_OFFSET": 0.0,
+        "AUDIO_OUTPUT_OFFSET": 0.0,
     }
 },
 )

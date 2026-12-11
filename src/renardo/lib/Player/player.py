@@ -883,9 +883,7 @@ class Player(Repeatable):
 
     def get_timestamp(self, beat=None):
         if beat is not None:
-            timestamp = self.main_event_clock.osc_message_time() - self.main_event_clock.beat_dur(
-                self.main_event_clock.now() - beat
-            )
+            timestamp = self.main_event_clock.time_at(beat)
         else:
             timestamp = self.main_event_clock.osc_message_time()
         return timestamp

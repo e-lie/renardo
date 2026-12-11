@@ -139,7 +139,8 @@ class ServerManager:
         self.port = osc_port
         self.SCLang_port = sclang_port
 
-        self.midi_nudge = 0
+        self.midi_offset = float(settings.get("core.MIDI_OUTPUT_OFFSET", 0.0))
+        self.audio_offset = float(settings.get("core.AUDIO_OUTPUT_OFFSET", 0.0))
 
         self.booted = False
         self.wait_time = 5
@@ -250,9 +251,25 @@ class ServerManager:
         self.fx_names = {name: fx.fullname for name, fx in fx_list.items()}
         return
 
-    def set_midi_nudge(self, value):
-        self.midi_nudge = value
+    def set_midi_offset(self, value):
+        """Sets the MIDI Output offset (seconds) applied to MIDI bundles."""
+        self.midi_offset = value
         return
+
+    def set_audio_offset(self, value):
+        """Sets the audio Output offset (seconds) applied to audio bundles."""
+        self.audio_offset = value
+        return
+
+    def set_midi_nudge(self, value):
+        """Deprecated alias of `set_midi_offset`."""
+        self.set_midi_offset(value)
+        return
+
+    @property
+    def midi_nudge(self):
+        """Deprecated alias of `midi_offset`."""
+        return self.midi_offset
 
     def update_synthdef_dict(self, synthdef_dict):
         self.synthdefs = synthdef_dict
@@ -268,7 +285,9 @@ class ServerManager:
     def get_midi_message(self, synthdef, packet, timestamp):
         """ Prepares an OSC message to trigger midi sent from SuperCollider """
 
-        bundle = OSCBundle(time=timestamp)
+        # The Output offset shifts the whole bundle; the `nudge` field read by
+        # sclang is kept in the message format but always zero.
+        bundle = OSCBundle(time=timestamp + self.midi_offset)
         bundle.setAddress(settings.get("sc_backend.OSC_MIDI_ADDRESS"))  # these need to be variable names at least
 
         msg = OSCMessage(settings.get("sc_backend.OSC_MIDI_ADDRESS"))
@@ -277,9 +296,8 @@ class ServerManager:
         vel = min(127, (packet.get("amp", 1) * 128) - 1)
         sus = packet.get("sus", 0.5)
         channel = packet.get("channel", 0)
-        nudge = self.midi_nudge
 
-        msg.append([synthdef, note, vel, sus, channel, nudge])
+        msg.append([synthdef, note, vel, sus, channel, 0])
 
         bundle.append(msg)
 
@@ -411,8 +429,8 @@ class ServerManager:
         if synthdef in ["MidiInstrumentProxy", "ReaperInstrumentProxy", "AbletonInstrument"]:  # this should be in a dict of synthdef to functions maybe? we need a "nudge to sync"
             return self.get_midi_message(synthdef, packet, timestamp)
 
-        # Create a bundle
-        bundle = OSCBundle(time=timestamp)
+        # Create a bundle, shifted by the audio Output offset
+        bundle = OSCBundle(time=timestamp + self.audio_offset)
 
         # Get the actual synthdef object
         synthdef = self.synthdefs[synthdef]

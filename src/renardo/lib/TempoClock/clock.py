@@ -7,6 +7,7 @@ import sys
 import threading
 
 from .scheduling_queue import SchedulingQueue, SoloPlayer, History, ScheduleError, Wrapper
+from .timeline import LocalTimeline, LinkTimeline
 from .point_in_time_registry import registry
 from .point_in_time import (
     PointInTime, NumericOperation, PointInTimeOperation,
@@ -16,7 +17,7 @@ from . import osc_trigger
 from .osc_trigger import OscTrigger, trig
 
 from renardo.lib.Player import Player
-from renardo.lib.TimeVar import TimeVar
+from renardo.lib.TimeVar import TimeVar, linvar
 from renardo.sc_backend.Midi import MidiIn, MIDIDeviceNotFound
 from renardo.sc_backend import TempoClient, ServerManager
 from renardo.settings_manager import settings
@@ -30,6 +31,47 @@ except ImportError:
     LINK_AVAILABLE = False
 
 logger = get_logger('lib.TempoClock.clock')
+
+# Tempo differences below this value (bpm) are not worth a push to Link and
+# identify the echo of our own push in the Link tempo callback.
+TEMPO_EPSILON = 0.01
+
+
+class TempoDriver(object):
+    """State of a tempo TimeVar driving the Link session tempo.
+
+    A continuous TimeVar (`linvar` and its subclasses `expvar`, `sinvar`,
+    `xvar`, `yvar`) is sampled every `Clock.link_tempo_period` beats; any
+    other TimeVar is stepped: its value is sent as soon as it changes.
+    """
+
+    def __init__(self, timevar, start_beat):
+        self.timevar = timevar
+        # A TimeVar only moves its position forward. Blocks evaluate
+        # `Clock.bpm` at their Beat, one Lookahead before the real Beat
+        # (players read `float(Clock.bpm)`), which would make the driver see
+        # the next step early. The driver evaluates its own copy instead.
+        self._evaluated = timevar.independent_copy()
+        self.continuous = isinstance(timevar, linvar)
+        self.start_beat = float(start_beat)
+        self.last_value = None       # last value sent to Link
+        self.next_push_beat = None   # continuous only
+        # Set by the Link tempo callback (another peer changed the tempo),
+        # handled by the next timing tick.
+        self.force_push = False
+
+    def value_at(self, beat):
+        """Value of the tempo TimeVar at the real `beat`."""
+        source = self.timevar
+        evaluated = self._evaluated
+        if evaluated.values is not source.values or evaluated.dur is not source.dur:
+            # Updated in place (e.g. `var.name = var(...)`)
+            evaluated = self._evaluated = source.independent_copy()
+        return float(evaluated.now(beat))
+
+    @property
+    def kind(self):
+        return "continuous" if self.continuous else "stepped"
 
 
 class TempoClock(object):
@@ -52,10 +94,17 @@ class TempoClock(object):
     def osc_trig_port(self, value):
         osc_trigger.configure(port=value)
 
-    def __init__(self, bpm=120.0, meter=(4,4)):
+    def __init__(self, bpm=120.0, meter=(4,4), timeline=None, run_blocks_inline=False):
 
         # Flag this when done init
         self.__setup   = False
+
+        # Evaluation Beat local to the thread executing a block (see now())
+        self._eval = threading.local()
+
+        # When True, blocks are executed in the thread calling
+        # _scheduling_tick (used by tests).
+        self.run_blocks_inline = run_blocks_inline
 
         # debug information
 
@@ -82,6 +131,13 @@ class TempoClock(object):
         self.bpm   = bpm
         self.meter = meter
 
+        # Beat <-> wall time mapping. The clock never converts beats to
+        # seconds itself: it always delegates to its timeline.
+        if timeline is None:
+            self._timeline = LocalTimeline(0.0, time.time(), bpm)
+        else:
+            self._timeline = timeline
+
         # Create the queue
         self.scheduling_queue = SchedulingQueue(clock=self)
         self.current_block = None
@@ -91,20 +147,44 @@ class TempoClock(object):
 
         # Can be configured
         self.latency_values = [0.25, 0.5, 0.75]
-        self.latency    = 0.25 # Time between starting processing osc messages and sending to server
-        self.latency_beats = 0.5  # Latency expressed in beats (for dynamic adjustment when BPM changes)
-        self.reference_bpm = bpm  # Reference BPM used to calculate latency in seconds from beats
+        # Safety margin (seconds) used to process a block before its Beat.
+        # It never shifts the Sounding time of the events.
+        self.lookahead  = 0.25
         self.nudge      = 0.0  # If you want to synchronise with something external, adjust the nudge
         self.hard_nudge = 0.0
-        self.scheduling_nudge = 0.0  # Constant anticipation (in seconds) subtracted from latency to compensate for scheduling/OSC delay
+
+        # Output offsets per backend (seconds), independent of the tempo.
+        # They are applied by the SuperCollider server manager when building
+        # the bundles.
+        self.midi_offset = float(settings.get("core.MIDI_OUTPUT_OFFSET", 0.0))
+        self.audio_offset = float(settings.get("core.AUDIO_OUTPUT_OFFSET", 0.0))
 
         self.bpm_start_time = time.time()
         self.bpm_start_beat = 0
 
+        # A fixed tempo change waiting for the timing thread to apply it.
+        # Stored as (target_beat, bpm); it never goes through the scheduling
+        # queue because blocks run one Lookahead before their Beat.
+        self._pending_tempo = None
+
+        # A meter change waiting for the timing thread to apply it while Link
+        # is on. Stored as (target_beat, meter), same reason as above.
+        self._pending_meter = None
+
+        # Tempo TimeVar driver (Link on only), run by the timing thread, see
+        # `_run_tempo_driver`. `link_tempo_period` is the sampling period in
+        # beats of a continuous tempo TimeVar.
+        self._tempo_driver = None
+        self.link_tempo_period = 1
+
         # The duration to sleep while continually looping
         self.sleep_values = [0.01, 0.001, 0.0001]
         self.sleep_time = 0.0001  # Default to high precision
-        self.midi_nudge = 0
+
+        # Rate-limited warning for OSC messages dropped because their
+        # timestamp is already in the past.
+        self._dropped_messages = 0
+        self._last_dropped_warning = 0.0
 
         # Debug
         self.debugging = False
@@ -114,12 +194,14 @@ class TempoClock(object):
         self.solo = SoloPlayer()
         self.thread = threading.Thread(target=self.run)
 
-        # Ableton Link integration
+        # Ableton Link integration: while enabled, the clock's timeline is a
+        # LinkTimeline and the Beat is read from the Link session.
         self.link = None
         self.link_enabled = False
-        self.link_sync_interval = 1  # Sync every 1 beat by default
-        self.link_phase_offset = 0.5  # Phase offset to align Link beats with Renardo (adjustable)
-        self.link_quantum = None  # Link quantum for beat alignment (None = use bar_length())
+
+        # Legacy tempo server/client slots (unused, kept so stop() is safe)
+        self.tempo_server = None
+        self.tempo_client = None
 
         # Deprecated network sync attributes (kept for backward compatibility)
         self.waiting_for_sync = False  # Legacy: was used for network sync
@@ -129,12 +211,6 @@ class TempoClock(object):
         self._beat_lock = threading.RLock()
         self._current_beat = 0.0  # Shared beat state (protected by _beat_lock)
         self._last_update_time = time.time()  # Last time we updated beat
-
-        # Link clock caching to reduce sampling errors
-        # Only query Link's clock at beat boundaries, interpolate between
-        self._link_beat_reference = 0.0  # Last beat queried from Link
-        self._link_time_reference = 0.0  # time.time() when we got _link_beat_reference
-        self._link_query_interval = 0.5  # Only query Link every 0.5 seconds (every ~60 beats @ 120 BPM)
 
         # BPM state management (protected by _bpm_lock)
         self._bpm_lock = threading.RLock()
@@ -225,261 +301,203 @@ class TempoClock(object):
 
     # ===== Ableton Link Integration =====
 
-    def _get_link_beat(self, session, link_time, quantum=None):
-        """
-        Get beat from Link session with phase offset applied.
-
-        Args:
-            session: Link session state
-            link_time: Link time in microseconds
-            quantum: Quantum for beat alignment (None = use self.link_quantum or bar_length())
-
-        Returns:
-            Link beat with phase offset applied
-        """
-        if quantum is None:
-            quantum = self.link_quantum if self.link_quantum is not None else self.bar_length()
-        link_beat = session.beatAtTime(link_time, quantum)
-        return link_beat + self.link_phase_offset
-
     def sync_to_link(self, enabled=True, sync_interval=1):
-        """Enable synchronization with Ableton Link.
+        """Enables (or disables) synchronization with Ableton Link.
+
+        While Link is on, the Renardo Beat is the Link beat with no offset and
+        a bar starts where the Link phase is 0 for a Quantum of `bar_length()`
+        (fixed when Link is enabled).
 
         Args:
-            enabled (bool): Enable/disable Link session
-            sync_interval (float): How often to sync (in beats). Default is 1 beat.
+            enabled (bool): Enable/disable the Link session.
+            sync_interval: Ignored, kept for backward compatibility (the Beat
+                is read from Link on every tick of the timing thread).
 
         Example:
-            Clock.sync_to_link()  # Enable Link sync at current BPM
-            Clock.sync_to_link(sync_interval=0.25)  # Sync every quarter beat
+            Clock.sync_to_link()               # Enable Link at the current tempo
+            Clock.sync_to_link(enabled=False)  # Leave the Link session
         """
+        if not enabled:
+            self.disable_link()
+            return True
+
         if not LINK_AVAILABLE:
-            print("Error: LinkPython not installed. Install with: pip install LinkPython-extern")
+            logger.error(
+                "Ableton Link is not available: install LinkPython-extern"
+            )
             return False
 
         try:
-            # Create Link instance if not exists
+            # 1. Create the Link instance and register its callbacks
             if self.link is None:
                 self.link = ableton_link.Link(self.get_bpm())
+                self.link.setTempoCallback(self._on_link_tempo)
+                self.link.setNumPeersCallback(self._on_link_num_peers)
+                self.link.setStartStopCallback(self._on_link_start_stop)
 
-                # Set up callbacks
-                def on_tempo_change(bpm):
-                    """Callback when Link tempo changes"""
-                    if abs(bpm - self.get_bpm()) > 0.01:
-                        if self.debugging:
-                            print(f"Link tempo changed to {bpm:.2f} BPM")
-                        # Schedule tempo change at next bar
-                        self.bpm = bpm
-
-                def on_num_peers_change(num_peers):
-                    """Callback when Link peers connect/disconnect"""
-                    if self.debugging:
-                        print(f"Link peers: {num_peers}")
-
-                def on_start_stop_change(is_playing):
-                    """Callback when Link play state changes"""
-                    if self.debugging:
-                        print(f"Link playback: {'playing' if is_playing else 'stopped'}")
-
-                self.link.setTempoCallback(on_tempo_change)
-                self.link.setNumPeersCallback(on_num_peers_change)
-                self.link.setStartStopCallback(on_start_stop_change)
-
-            # Enable Link session
-            self.link.enabled = enabled
+            # 2. Enable the session (start/stop sync kept as before, it has no
+            # effect on Renardo)
+            self.link.enabled = True
             self.link.startStopSyncEnabled = True
-            self.link_enabled = enabled
-            self.link_sync_interval = sync_interval
 
-            # Sync initial tempo to Link
-            session = self.link.captureSessionState()
-            link_time = self.link.clock().micros()
-            session.setTempo(self.get_bpm(), link_time)
-            self.link.commitSessionState(session)
+            # 3-5. Push Renardo's tempo, set the Quantum to one bar and keep
+            # the Beat numbering close to the current one.
+            bpm = self.get_bpm()
+            quantum = self.bar_length()
+            now = time.time()
+            beat_before = self._timeline.beat_at(now)
+            timeline = LinkTimeline(self.link, quantum)
+            timeline.set_tempo(bpm, now)
+            timeline.request_beat(beat_before, now)
 
-            # Start periodic sync
-            if enabled:
-                self.schedule(self._link_sync_update, self.next_bar())
-                print(f"Ableton Link enabled at {self.get_bpm():.2f} BPM (peers: {self.link.numPeers()})")
+            # 6. Switch the clock to the Link timeline (thread-safe with
+            # respect to the timing thread)
+            with self._beat_lock:
+                now = time.time()
+                self._timeline = timeline
+                self.link_enabled = True
+                self._current_beat = self.beat = timeline.beat_at(now)
+                self._last_update_time = now
+                beat_after = self._current_beat
 
+            # A tempo TimeVar already in Clock.bpm drives the Link tempo from
+            # the next bar, as if it had been written with Link on.
+            if isinstance(self.bpm, TimeVar):
+                self._install_tempo_driver(self.bpm)
+
+            # 7. Report
+            logger.info(
+                "Ableton Link enabled: tempo=%.2f bpm, peers=%d, quantum=%g, "
+                "beat %.3f -> %.3f",
+                timeline.tempo(), self.link.numPeers(), quantum,
+                beat_before, beat_after,
+            )
             return True
 
         except Exception as e:
-            print(f"Error enabling Link: {e}")
+            logger.error("Error enabling Ableton Link: %s", e)
             return False
 
     def disable_link(self):
-        """Disable Ableton Link synchronization."""
+        """Disables Ableton Link synchronization without any Beat jump.
+
+        A pending meter change is applied at once (without Link a meter change
+        is immediate).
+        """
+        with self._beat_lock:
+            # Without Link, a tempo TimeVar left in Clock.bpm goes back to the
+            # local behaviour.
+            self._stop_tempo_driver("Link disabled")
+            pending_meter = self._pending_meter
+            self._pending_meter = None
+            if pending_meter is not None:
+                object.__setattr__(self, "meter", pending_meter[1])
+                logger.info(
+                    "Pending meter %s applied at once (Link disabled)",
+                    pending_meter[1],
+                )
+            if self.link_enabled:
+                now = time.time()
+                beat = self._timeline.beat_at(now)
+                bpm = self._timeline.tempo()
+                self._timeline = LocalTimeline(beat, now, bpm)
+                self.link_enabled = False
+                self._current_beat = self.beat = beat
+                self._last_update_time = now
+                if not isinstance(self.bpm, TimeVar):
+                    object.__setattr__(self, "bpm", bpm)
+                logger.info(
+                    "Ableton Link disabled at beat %.3f (tempo %.2f bpm)",
+                    beat, bpm,
+                )
+            self.link_enabled = False
         if self.link is not None:
             self.link.enabled = False
-            self.link_enabled = False
-            print("Ableton Link disabled")
         return
 
-    def _link_sync_at_beat(self, beat):
-        """Synchronization with Ableton Link called at each beat from main loop.
-        This replaces the periodic sync for better responsiveness.
+    def _on_link_tempo(self, bpm):
+        """Link tempo callback (tempo changed by a peer, e.g. Ableton Live).
 
-        IMPROVED: Better drift correction to prevent slow desynchronization.
-
-        Args:
-            beat: Current beat from the clock
+        Called from a Link thread: keep it light. The Link timeline already
+        follows the new tempo, so only the stored tempo value is updated. It
+        never goes through the `bpm` setter, which would schedule a change and
+        push it back to Link.
         """
-        if not self.link_enabled or self.link is None:
+        if not self.link_enabled:
             return
-
-        try:
-            # Capture Link session state
-            session = self.link.captureSessionState()
-            link_time = self.link.clock().micros()
-
-            # Get Link's current tempo
-            link_tempo = session.tempo()
-            current_tempo = self.get_bpm()
-
-            # === TEMPO SYNC ===
-            tempo_diff = abs(link_tempo - current_tempo)
-            if tempo_diff > 0.01:
-                # Link has different tempo - update ours
-                if self.debugging:
-                    print(f"[Link Tempo Sync @beat {int(beat)}] {current_tempo:.2f} → {link_tempo:.2f} BPM (diff: {tempo_diff:.3f})")
-                self.bpm = link_tempo
-                # Reset the BPM start time to now to avoid accumulation
-                self.bpm_start_time = time.time()
-                self.bpm_start_beat = beat
-                # Adjust latency to maintain constant beat-based latency with new BPM
-                self.update_latency_for_bpm(link_tempo)
-
-            # === BEAT/PHASE SYNC (IMPROVED) ===
-            # Use quantum=1 for beat-by-beat sync
-            link_beat = self._get_link_beat(session, link_time)
-            clock_beat = beat
-
-            # Calculate drift (difference between Link and our clock)
-            beat_drift = link_beat - clock_beat
-
-            if self.debugging:
-                link_phase_4 = session.phaseAtTime(link_time, 4)
-                clock_phase_4 = clock_beat % 4
-                print(f"[Link Sync @beat {int(beat)}] Link: {link_beat:.3f} | Clock: {clock_beat:.3f} | "
-                      f"Drift: {beat_drift:+.4f} beats ({beat_drift*500:.2f}ms @ 120BPM)")
-
-            # === IMPROVED DRIFT CORRECTION ===
-            # This is the key fix: more aggressive correction to prevent slow drift
-            drift_threshold = 0.005  # Tighter threshold (5ms at 120 BPM)
-
-            if abs(beat_drift) > drift_threshold:
-                # Always correct drift, not just at bar boundaries
-                # Use proportional-integral style correction
-
-                clock_phase = clock_beat % 4
-                is_at_bar_start = (clock_phase < 0.1)  # Close to bar start
-
-                if is_at_bar_start or abs(beat_drift) > 0.05:
-                    # At bar start OR significant drift: strong correction
-                    if self.debugging:
-                        print(f"[Link Sync STRONG] Resync beat: {clock_beat:.4f} → {link_beat:.4f} (drift: {beat_drift:+.4f})")
-
-                    # Reset beat position to match Link exactly
-                    with self._beat_lock:
-                        self._current_beat = link_beat
-                        self.beat = link_beat
-                        # Reset Link cache reference point when we resync
-                        self._link_beat_reference = link_beat
-                        self._link_time_reference = time.time()
-
-                    # Also reset the beat tracking reference
-                    self.bpm_start_beat = link_beat
-                    self.bpm_start_time = time.time()
-
-                else:
-                    # Mid-bar but noticeable drift: use nudge correction
-                    # MORE AGGRESSIVE: correct 10% of drift per beat instead of 0.1%
-                    # At 120 BPM, beats come every 0.5s, so we correct quickly
-                    correction_factor = 0.1  # Correct 10% of drift per beat
-                    nudge_correction = beat_drift * correction_factor / 60.0  # Convert beats to seconds
-
-                    if abs(nudge_correction) > 0.0001:
-                        self.nudge += nudge_correction
-
-                        if self.debugging:
-                            print(f"[Link Sync NUDGE] Correction: {nudge_correction:+.6f}s (total nudge: {self.nudge:+.6f}s) | "
-                                  f"Drift remaining: {(beat_drift * (1-correction_factor)):+.4f}")
-
-            # === PERIODIC FULL RESYNC (Safety net) ===
-            # Every 32 beats, do a full resync even if drift is small
-            # This prevents accumulation of tiny errors
-            beat_int = int(beat)
-            if beat_int > 0 and beat_int % 32 == 0:
-                if self.debugging:
-                    print(f"[Link Sync PERIODIC] Full resync at beat {beat_int}")
-
-                link_beat_periodic = self._get_link_beat(session, link_time)
-                current_time = time.time()
-                with self._beat_lock:
-                    self._current_beat = link_beat_periodic
-                    self.beat = link_beat_periodic
-                    # Reset Link cache reference point
-                    self._link_beat_reference = link_beat_periodic
-                    self._link_time_reference = current_time
-
-                self.bpm_start_beat = link_beat_periodic
-                self.bpm_start_time = current_time
-
-        except Exception as e:
-            if self.debugging:
-                print(f"[Link Sync Error @beat {int(beat)}] {e}")
-                import traceback
-                traceback.print_exc()
-
-    def _link_sync_update(self):
-        """DEPRECATED: Old periodic synchronization method.
-        Now using _link_sync_at_beat() called from main loop.
-        Kept for backward compatibility.
-        """
-        if not self.link_enabled or self.link is None:
+        driver = self._tempo_driver
+        if driver is not None and self._current_beat >= driver.start_beat:
+            if (driver.last_value is not None
+                    and abs(float(bpm) - driver.last_value) <= TEMPO_EPSILON):
+                # Echo of our own push
+                return
+            # The tempo TimeVar wins over the external change. The value is
+            # sent back by the next timing tick, not from this Link thread.
+            logger.info(
+                "[Link] External tempo %.2f bpm overwritten by the tempo "
+                "TimeVar", bpm,
+            )
+            driver.force_push = True
             return
+        if not isinstance(self.bpm, TimeVar):
+            object.__setattr__(self, "bpm", float(bpm))
+        logger.debug("[Link] Tempo changed by a peer: %.2f bpm", bpm)
 
-        # This method is no longer used with the new per-beat sync
-        # Re-schedule if still needed for some reason
-        if hasattr(self, 'link_sync_interval'):
-            self.schedule(self._link_sync_update, self.now() + self.link_sync_interval)
+    def _on_link_num_peers(self, num_peers):
+        """Link peers callback (called from a Link thread)."""
+        logger.info("[Link] Peers: %d", num_peers)
+
+    def _on_link_start_stop(self, is_playing):
+        """Link start/stop callback (called from a Link thread)."""
+        logger.debug(
+            "[Link] Playback: %s", "playing" if is_playing else "stopped"
+        )
 
     def link_status(self):
-        """Display current Ableton Link status."""
-        if not LINK_AVAILABLE:
-            print("LinkPython not installed")
-            return
+        """Displays the current Ableton Link synchronization state.
 
-        if self.link is None or not self.link_enabled:
-            print("Ableton Link is disabled")
-            return
-
+        The clock fields (meter, lookahead, output offsets, tempo driver) are
+        shown even when LinkPython is not installed, only the Link-specific
+        fields then read as unavailable.
+        """
         try:
-            session = self.link.captureSessionState()
-            link_time = self.link.clock().micros()
+            enabled = bool(
+                LINK_AVAILABLE and self.link_enabled and self.link is not None
+            )
+            timeline = self._timeline
+            now = time.time()
+            beat = timeline.beat_at(now)
+            quantum = getattr(timeline, "quantum", None) if enabled else None
+            if quantum is None:
+                quantum = self.bar_length()
+            peers = self.link.numPeers() if enabled else 0
 
-            tempo = session.tempo()
-            quantum = self.link_quantum if self.link_quantum is not None else self.bar_length()
-            beat = self._get_link_beat(session, link_time)
-            phase = session.phaseAtTime(link_time, quantum)
-            is_playing = session.isPlaying()
-            num_peers = self.link.numPeers()
-
-            print(f"=== Ableton Link Status ===")
-            print(f"Enabled: {self.link.enabled}")
-            print(f"Tempo: {tempo:.2f} BPM")
+            print("=== Ableton Link Status ===")
+            if not LINK_AVAILABLE:
+                print("Available: no (LinkPython-extern not installed)")
+            print(f"Enabled: {enabled}")
+            print(f"Tempo: {timeline.tempo():.2f} BPM")
             print(f"Beat: {beat:.2f}")
-            print(f"Phase: {phase:.2f} / {quantum}")
-            print(f"Playing: {is_playing}")
-            print(f"Peers: {num_peers}")
-            print(f"Meter: {self.meter[0]}/{self.meter[1]}")
-            print(f"Quantum: {quantum} (bar_length={self.bar_length()})")
-            print(f"Phase offset: {self.link_phase_offset}")
-            print(f"Sync Interval: every {self.link_sync_interval} beat(s)")
+            print(f"Phase: {beat % quantum:.2f} / {quantum:g}")
+            print(f"Peers: {peers}")
+            print(f"Meter: {self.meter[0]}/{self.meter[1]} (bar_length={self.bar_length():g})")
+            print(f"Lookahead: {self.lookahead:.3f} s")
+            print(f"midi_offset: {self.midi_offset:+.3f} s")
+            print(f"audio_offset: {self.audio_offset:+.3f} s")
+            driver = self._tempo_driver
+            if driver is not None:
+                print(
+                    f"TimeVar tempo driver: active ({driver.kind}, "
+                    f"link_tempo_period={self.link_tempo_period:g})"
+                )
+            else:
+                print(
+                    "TimeVar tempo driver: inactive "
+                    f"(link_tempo_period={self.link_tempo_period:g})"
+                )
 
         except Exception as e:
-            print(f"Error getting Link status: {e}")
+            logger.error("Error getting Ableton Link status: %s", e)
 
     # ===== End Ableton Link Integration =====
 
@@ -497,12 +515,19 @@ class TempoClock(object):
         return item in self.items
 
     def update_tempo_now(self, bpm):
-        """Emergency override for updating tempo immediately (not at next bar)"""
-        self.last_now_call = self.bpm_start_time = time.time()
-        self.bpm_start_beat = self.now()
+        """Emergency override for updating tempo immediately (not at next bar).
+
+        Cancels any pending fixed tempo change before pivoting the timeline
+        on the current time.
+        """
+        self._pending_tempo = None
+        self._stop_tempo_driver("immediate tempo change")
+        now = time.time()
+        current_beat = self.now()
+        self._timeline.set_tempo(float(bpm), now)
+        self.last_now_call = self.bpm_start_time = now
+        self.bpm_start_beat = current_beat
         object.__setattr__(self, "bpm", bpm)
-        # Adjust latency to maintain constant beat-based latency
-        self.update_latency_for_bpm(bpm)
         return
 
     def set_tempo(self, bpm, override=False):
@@ -517,6 +542,15 @@ class TempoClock(object):
     def update_tempo(self, bpm):
         """Schedules the BPM change at the next bar
 
+        A fixed tempo change is stored as pending and applied by the timing
+        thread as soon as the real Beat reaches the target (see
+        `_apply_pending_tempo`); it stops a tempo TimeVar driver.
+
+        A tempo TimeVar with Link on installs a tempo driver run by the timing
+        thread from the next bar (see `_run_tempo_driver`). Without Link it
+        keeps its historical path and is scheduled in the queue at the next
+        bar.
+
         Returns the beat and start time of the next change.
         This ensures tempo changes happen at musically sensible moments.
         """
@@ -525,8 +559,35 @@ class TempoClock(object):
         except AssertionError as err:
             raise ValueError(err)
 
+        if isinstance(bpm, TimeVar):
+            # A tempo TimeVar is not a fixed change: it replaces any pending
+            # one.
+            self._pending_tempo = None
+            if self.link_enabled:
+                object.__setattr__(self, "bpm", bpm)
+                driver = self._install_tempo_driver(bpm)
+                return driver.start_beat, self.time_at(driver.start_beat)
+            return self._schedule_timevar_tempo(bpm)
+
+        self._stop_tempo_driver("fixed tempo written")
+        target_beat = self.next_bar()
+        old_bpm = self.get_bpm()
+        # Time of the target Beat with the old tempo (the pending change is
+        # not in the timeline yet).
+        target_time = self._timeline.time_at(target_beat)
+        # Only one pending change at a time: the latest write replaces the
+        # previous one.
+        self._pending_tempo = (target_beat, float(bpm))
+        logger.debug(
+            "Tempo change recorded: beat=%.3f old_bpm=%.2f new_bpm=%.2f",
+            target_beat, old_bpm, float(bpm),
+        )
+        return target_beat, target_time
+
+    def _schedule_timevar_tempo(self, bpm):
+        """Schedules a tempo TimeVar at the next bar (historical path)."""
         next_bar = self.next_bar()
-        bpm_start_time = self.get_time_at_beat(next_bar)
+        bpm_start_time = self.time_at(next_bar)
         bpm_start_beat = next_bar
 
         def func():
@@ -534,36 +595,197 @@ class TempoClock(object):
             object.__setattr__(self, "bpm", bpm)
             self.last_now_call = self.bpm_start_time = bpm_start_time
             self.bpm_start_beat = bpm_start_beat
-
-            # Push tempo to Ableton Link if enabled
-            if self.link_enabled and self.link is not None:
-                try:
-                    session = self.link.captureSessionState()
-                    link_time = self.link.clock().micros()
-                    session.setTempo(bpm, link_time)
-                    self.link.commitSessionState(session)
-                    if self.debugging:
-                        print(f"[Link] Pushed tempo to Link: {bpm:.2f} BPM")
-                except Exception as e:
-                    print(f"[Link] Error pushing tempo: {e}")
-
-            # Also push tempo to Ableton Live directly if ableton backend is enabled
-            from renardo.settings_manager import settings
-            if settings.get("ableton_backend.ABLETON_BACKEND_ENABLED"):
-                try:
-                    from renardo import runtime
-                    if hasattr(runtime, 'ableton_project') and runtime.ableton_project is not None:
-                        runtime.ableton_project.change_ableton_bpm(bpm)
-                        if self.debugging:
-                            print(f"[Ableton] Pushed tempo to Ableton Live: {bpm:.2f} BPM")
-                except Exception as e:
-                    if self.debugging:
-                        print(f"[Ableton] Error pushing tempo: {e}")
+            self._notify_tempo_change(bpm)
 
         # Schedule tempo change for next bar
         self.schedule(func, next_bar, is_priority=True)
 
         return bpm_start_beat, bpm_start_time
+
+    def _apply_pending_tempo(self, beat):
+        """Applies the pending fixed tempo change once `beat` reaches it.
+
+        The pivot is the time of the target Beat computed with the old tempo,
+        so the Beat stays continuous and the change lands exactly on the
+        target Beat even though blocks are computed one Lookahead earlier.
+        """
+        pending = self._pending_tempo
+        if pending is None:
+            return
+
+        target_beat, bpm = pending
+        if beat < target_beat:
+            return
+
+        old_bpm = self.get_bpm()
+        pivot = self._timeline.time_at(target_beat)
+        self._timeline.set_tempo(float(bpm), pivot)
+        self._pending_tempo = None
+        object.__setattr__(self, "bpm", bpm)
+        self.last_now_call = self.bpm_start_time = pivot
+        self.bpm_start_beat = target_beat
+        logger.debug(
+            "Tempo change applied: beat=%.3f old_bpm=%.2f new_bpm=%.2f",
+            target_beat, old_bpm, float(bpm),
+        )
+        self._notify_tempo_change(bpm)
+
+    def update_meter(self, meter):
+        """Changes the meter (called by `Clock.meter = (a, b)`).
+
+        Without Link the change is immediate. With Link it is recorded as
+        pending and applied by the timing thread at the start of the next bar
+        (computed with the old meter), never through the scheduling queue:
+        the Link Quantum becomes the new `bar_length()` and the current Beat
+        is requested again so Renardo's bars realign on the Link bar grid.
+        Until then `meter`, `bar_length()` and `next_bar()` keep the old
+        meter. A new write before the change is applied replaces it.
+
+        The resulting one-time Beat jump is accepted and logged; the
+        scheduling queue is not shifted. After a forward jump, the blocks
+        whose Beat was skipped run at once and messages already late are
+        dropped by the late message filter; after a backward jump, the blocks
+        wait.
+        """
+        if not self.link_enabled:
+            self._pending_meter = None
+            object.__setattr__(self, "meter", meter)
+            return
+
+        target_beat = self.next_bar()
+        self._pending_meter = (target_beat, meter)
+        logger.debug(
+            "Meter change recorded: beat=%.3f meter=%s", target_beat, meter
+        )
+
+    def _apply_pending_meter(self, beat, now):
+        """Applies the pending meter change once `beat` reaches it (Link on)."""
+        pending = self._pending_meter
+        if pending is None or not self.link_enabled:
+            return
+
+        target_beat, meter = pending
+        if beat < target_beat:
+            return
+
+        with self._beat_lock:
+            timeline = self._timeline
+            beat_before = timeline.beat_at(now)
+            object.__setattr__(self, "meter", meter)
+            quantum = self.bar_length()
+            timeline.set_quantum(quantum)
+            timeline.request_beat(beat_before, now)
+            beat_after = timeline.beat_at(now)
+            self._current_beat = self.beat = beat_after
+            self._pending_meter = None
+        logger.info(
+            "Meter %s -> quantum %g, beat jump %+.3f (%.3f -> %.3f)",
+            meter, quantum, beat_after - beat_before, beat_before, beat_after,
+        )
+
+    def _install_tempo_driver(self, timevar):
+        """Makes `timevar` drive the Link tempo from the next bar."""
+        driver = TempoDriver(timevar, self.next_bar())
+        self._tempo_driver = driver
+        logger.info(
+            "Tempo TimeVar driver installed: %s, start beat %.3f, "
+            "link_tempo_period=%g",
+            driver.kind, driver.start_beat, self.link_tempo_period,
+        )
+        return driver
+
+    def _stop_tempo_driver(self, reason):
+        if self._tempo_driver is not None:
+            self._tempo_driver = None
+            logger.info("Tempo TimeVar driver stopped (%s)", reason)
+
+    def _run_tempo_driver(self, beat, now):
+        """Sends the tempo TimeVar value to the Link timeline (timing thread).
+
+        Never runs through the scheduling queue: blocks are computed one
+        Lookahead before their Beat, a tempo pushed from there would pivot the
+        Link timeline in the future.
+
+        The TimeVar is evaluated at the real Beat passed explicitly. A stepped
+        TimeVar is evaluated on every tick (1 ms): `TimeVar.now(beat)` costs
+        about 1 µs (incremental index lookup), so no throttling is needed.
+        Renardo keeps reading its Beat from Link, so it follows the staircase
+        actually sent, not the ideal curve. Accepted error: an event computed
+        in the Lookahead window just before a step is timestamped with the
+        old tempo.
+        """
+        driver = self._tempo_driver
+        if driver is None or not self.link_enabled or beat < driver.start_beat:
+            return
+
+        timeline = self._timeline
+        if driver.force_push:
+            driver.force_push = False
+            value = driver.value_at(beat)
+            timeline.set_tempo(value, now)
+            driver.last_value = value
+            if driver.continuous:
+                driver.next_push_beat = beat + self.link_tempo_period
+            logger.debug("Tempo TimeVar pushed back: %.2f bpm", value)
+            return
+
+        if driver.continuous:
+            if driver.next_push_beat is not None and beat < driver.next_push_beat:
+                return
+            value = driver.value_at(beat)
+            if abs(value - timeline.tempo()) > TEMPO_EPSILON:
+                timeline.set_tempo(value, now)
+                driver.last_value = value
+                logger.debug(
+                    "Tempo TimeVar sample pushed: beat=%.3f bpm=%.2f",
+                    beat, value,
+                )
+            # Keep the samples on the grid of the period (no drift from the
+            # tick resolution), unless the Beat jumped past it.
+            base = driver.next_push_beat
+            if base is None:
+                base = driver.start_beat
+            next_push = base + self.link_tempo_period
+            if next_push <= beat:
+                next_push = beat + self.link_tempo_period
+            driver.next_push_beat = next_push
+        else:
+            value = driver.value_at(beat)
+            if driver.last_value is None or value != driver.last_value:
+                timeline.set_tempo(value, now)
+                driver.last_value = value
+                logger.debug(
+                    "Tempo TimeVar step pushed: beat=%.3f bpm=%.2f",
+                    beat, value,
+                )
+
+    def _notify_tempo_change(self, bpm):
+        """Pushes a newly applied tempo to Ableton Live.
+
+        With Link on, the tempo reaches the Link session through
+        `timeline.set_tempo`; this only adds the direct push to Live.
+        """
+        # Push tempo to Ableton Live directly if the ableton backend is
+        # enabled. The push goes through OSC and could block, so keep it off
+        # the timing thread.
+        if settings.get("ableton_backend.ABLETON_BACKEND_ENABLED"):
+            threading.Thread(
+                target=self._push_tempo_to_live,
+                args=(bpm,),
+                name="TempoClock-PushTempoToLive",
+                daemon=True,
+            ).start()
+
+    def _push_tempo_to_live(self, bpm):
+        """Pushes a tempo to the Ableton Live backend, if available."""
+        try:
+            from renardo import runtime
+            project = getattr(runtime, "ableton_project", None)
+            if project is not None:
+                project.change_ableton_bpm(bpm)
+                logger.debug("[Ableton] Pushed tempo to Ableton Live: %s", bpm)
+        except Exception as e:
+            logger.debug("[Ableton] Error pushing tempo: %s", e)
 
 
     def swing(self, amount=0.1):
@@ -578,24 +800,83 @@ class TempoClock(object):
         return
 
     def set_latency(self, value):
-        """ Sets the `latency` attribute to values based on desired high/low/medium latency """
+        """ Sets `lookahead` from the high/low/medium presets. """
         assert 0 <= value <= 2
-        self.latency = self.latency_values[value]
+        self.lookahead = self.latency_values[value]
         return
+
+    def _server(self):
+        """Returns the ServerManager in use, if any."""
+        server = self.__dict__.get("server")
+        if server is None:
+            server = getattr(type(self), "server", None)
+        return server
+
+    def _check_offsets(self):
+        """Warns when an Output offset leaves no room before the lookahead."""
+        lookahead = self.__dict__.get("lookahead", 0.25)
+        midi_offset = self.__dict__.get("midi_offset", 0.0)
+        audio_offset = self.__dict__.get("audio_offset", 0.0)
+        if min(midi_offset, audio_offset) < -(lookahead - 0.02):
+            logger.warning(
+                "Output offset (midi=%.3fs, audio=%.3fs) is larger than the "
+                "lookahead (%.3fs): events of that backend may be sent late. "
+                "Consider increasing Clock.lookahead.",
+                midi_offset, audio_offset, lookahead,
+            )
+
+    def _set_output_offset(self, attr, value):
+        value = float(value)
+        object.__setattr__(self, attr, value)
+        server = self._server()
+        if server is not None:
+            if attr == "midi_offset":
+                server.set_midi_offset(value)
+            else:
+                server.set_audio_offset(value)
+        self._check_offsets()
 
     def __setattr__(self, attr, value):
         if attr == "bpm" and self.__setup:
             # Schedule for next bar
 
             start_beat, start_time = self.update_tempo(value)
+        elif attr == "meter" and self.__setup:
+            self.update_meter(value)
+        elif attr == "lookahead" and self.__setup:
+            object.__setattr__(self, "lookahead", float(value))
+            self._check_offsets()
+        elif attr == "latency" and self.__setup:
+            # `latency` is a compatibility alias of `lookahead`
+            self.lookahead = value
+        elif attr in ("midi_offset", "audio_offset") and self.__setup:
+            self._set_output_offset(attr, value)
         elif attr == "midi_nudge" and self.__setup:
-
-            # Adjust nudge for midi devices
-
-            self.server.set_midi_nudge(value)
-
-            object.__setattr__(self, "midi_nudge", value)
-
+            # `midi_nudge` is an exact alias of `midi_offset`
+            self.midi_offset = value
+        elif attr == "scheduling_nudge" and self.__setup:
+            logger.warning(
+                "Clock.scheduling_nudge is deprecated: use Clock.midi_offset / "
+                "Clock.audio_offset (seconds)"
+            )
+            self.midi_offset = -float(value)
+            self.audio_offset = -float(value)
+        elif attr == "link_tempo_period" and self.__setup:
+            try:
+                period = float(value)
+            except (TypeError, ValueError):
+                period = 0.0
+            if period <= 0:
+                logger.warning(
+                    "Clock.link_tempo_period must be a positive number of "
+                    "beats, %r ignored", value,
+                )
+            else:
+                object.__setattr__(self, "link_tempo_period", period)
+        elif attr in ("link_phase_offset", "link_quantum") and self.__setup:
+            logger.warning(
+                "Clock.%s is deprecated and has no effect", attr
+            )
         elif attr == "osc_trig_addr":
 
             osc_trigger.configure(addr=value)
@@ -609,6 +890,20 @@ class TempoClock(object):
             self.__dict__[attr] = value
 
         return
+
+    def __getattr__(self, attr):
+        # Compatibility aliases for attributes that no longer exist
+        if attr == "latency":
+            return self.__dict__.get("lookahead", 0.25)
+        if attr == "midi_nudge":
+            return self.__dict__.get("midi_offset", 0.0)
+        if attr == "scheduling_nudge":
+            return -self.__dict__.get("audio_offset", 0.0)
+        raise AttributeError(
+            "'{}' object has no attribute '{}'".format(
+                type(self).__name__, attr
+            )
+        )
 
     def bar_length(self):
         """ Returns the length of a bar in terms of beats """
@@ -632,27 +927,18 @@ class TempoClock(object):
 
     def get_bpm(self):
         """ Returns the current beats per minute as a floating point number """
-        if isinstance(self.bpm, TimeVar):
+        if self.link_enabled:
+            # The Link session holds the tempo actually in effect
+            bpm_val = self._timeline.tempo()
+        elif isinstance(self.bpm, TimeVar):
             bpm_val = self.bpm.now(self.beat)
         else:
-            bpm_val = self.bpm
+            bpm_val = self._timeline.tempo()
         return float(bpm_val)
 
     def get_latency(self):
-        """ Returns self.latency (which is in seconds) as a fraction of a beat """
-        return self.seconds_to_beats(self.latency)
-
-    def update_latency_for_bpm(self, bpm=None):
-        """ Adjust latency in seconds to maintain constant latency in beats when BPM changes """
-        # Use provided BPM or get current BPM
-        if bpm is None:
-            bpm = self.get_bpm()
-        # Convert latency from beats to seconds based on current BPM
-        # latency_seconds = (latency_beats / BPM) * 60
-        self.latency = (self.latency_beats / bpm) * 60.0
-        if self.debugging:
-            print(f"[Latency Adjust] BPM: {bpm:.1f} | Latency: {self.latency:.4f}s ({self.latency_beats:.2f} beats)")
-        return
+        """ Returns the lookahead (which is in seconds) as a fraction of a beat """
+        return self.seconds_to_beats(self.lookahead)
 
     def get_elapsed_beats_from_last_bpm_change(self):
         """ Returns the number of beats that *should* have elapsed since the last tempo change """
@@ -666,13 +952,23 @@ class TempoClock(object):
         """ Returns current machine clock time with nudges values added """
         return time.time() + float(self.nudge) + float(self.hard_nudge)
 
+    def time_at(self, beat):
+        """ Returns the wall time (Sounding time) at which `beat` is reached
+
+        While a fixed tempo change is pending, Beats after its target already
+        use the new tempo. This keeps events computed in the Lookahead window
+        just before the change timestamped correctly.
+        """
+        pending = self._pending_tempo
+        if pending is not None and beat > pending[0]:
+            target_beat, bpm = pending
+            target_time = self._timeline.time_at(target_beat)
+            return target_time + (beat - target_beat) * 60.0 / bpm
+        return self._timeline.time_at(beat)
+
     def get_time_at_beat(self, beat):
-        """ Returns the time that the local computer's clock will be at 'beat' value """
-        if isinstance(self.bpm, TimeVar):
-            t = self.get_time() + self.beat_dur(beat - self.now())        
-        else:
-            t = self.bpm_start_time + self.beat_dur(beat - self.bpm_start_beat) 
-        return t
+        """ Alias of `time_at` kept for backward compatibility """
+        return self.time_at(beat)
 
     def sync_to_midi(self, port=0, sync=True):
         """ If there is an available midi-in device sending MIDI Clock messages,
@@ -699,6 +995,7 @@ class TempoClock(object):
         self.beat = beat
         self.bpm_start_beat = beat
         self.bpm_start_time = self.start_time
+        self._timeline.request_beat(float(beat), self.start_time)
         # self.time = time() - self.start_time
         for player in self.playing:
             player(count=True)
@@ -713,11 +1010,15 @@ class TempoClock(object):
 
     def _update_beat(self, now):
         """
-        Update current beat based on elapsed time. Called only by TimingThread.
-        Handles both fixed BPM and TimeVar (dynamic) BPM modes.
+        Update current beat based on elapsed time. Called from _timing_tick.
 
-        CRITICAL: When Link is enabled, use Link as the source of truth to prevent drift.
-        Uses periodic Link queries + interpolation to avoid sampling jitter.
+        Fixed tempo always delegates the beat <-> time mapping to the clock's
+        timeline. A tempo TimeVar keeps the historical incremental integration
+        (the timeline is re-anchored on the current beat so time_at() of a
+        future beat approximates with the current tempo).
+
+        With Ableton Link on, the Beat is read directly from the Link
+        timeline (no cache, no interpolation, no resync).
 
         Args:
             now: Current time from time.time()
@@ -726,49 +1027,21 @@ class TempoClock(object):
             Updated beat value
         """
         with self._beat_lock:
-            bpm = self.get_bpm()
+            bpm_attribute = self.bpm
 
-            # === IF LINK IS ENABLED: USE LINK AS SOURCE OF TRUTH ===
-            # This is crucial to prevent slow drift over time
-            if self.link_enabled and self.link is not None:
-                try:
-                    # Only query Link periodically to avoid sampling jitter
-                    # Between queries, interpolate using known BPM
-                    time_since_link_query = now - self._link_time_reference
-
-                    if time_since_link_query > self._link_query_interval or self._link_time_reference == 0.0:
-                        # Time to query Link again
-                        session = self.link.captureSessionState()
-                        link_time = self.link.clock().micros()
-
-                        # Get beat directly from Link - this is the authoritative source
-                        link_beat = self._get_link_beat(session, link_time)
-
-                        # Cache this reference point
-                        self._link_beat_reference = link_beat
-                        self._link_time_reference = now
-                        self._current_beat = link_beat
-
-                        if self.debugging:
-                            print(f"[Link Query] Beat: {link_beat:.4f} @ {now:.6f}")
-                    else:
-                        # Interpolate between Link queries using BPM
-                        interpolated_beat = self._link_beat_reference + (time_since_link_query * bpm / 60.0)
-                        self._current_beat = interpolated_beat
-                except:
-                    # If Link fails, fall back to local calculation
-                    pass
+            if self.link_enabled:
+                self._current_beat = self._timeline.beat_at(now)
+            elif isinstance(bpm_attribute, TimeVar):
+                # TimeVar mode: incremental update
+                bpm = self.get_bpm()
+                delta = now - self._last_update_time
+                self._current_beat += delta * (bpm / 60.0)
+                self._last_update_time = now
+                # Approximate future times with the current tempo
+                self._timeline.request_beat(self._current_beat, now, bpm=bpm)
             else:
-                # === NO LINK: Use local beat calculation ===
-                if isinstance(bpm, TimeVar):
-                    # TimeVar mode: incremental update
-                    delta = now - self._last_update_time
-                    self._current_beat += delta * (bpm / 60.0)
-                    self._last_update_time = now
-                else:
-                    # Fixed BPM mode: absolute calculation from reference point
-                    elapsed = now - self.bpm_start_time
-                    self._current_beat = self.bpm_start_beat + (elapsed * bpm / 60.0)
+                # Fixed BPM mode: absolute calculation from the timeline
+                self._current_beat = self._timeline.beat_at(now)
 
             # Keep legacy self.beat in sync for backward compatibility
             self.beat = self._current_beat
@@ -776,81 +1049,84 @@ class TempoClock(object):
 
             return self._current_beat
 
+    def _timing_tick(self, now):
+        """Single iteration of the timing loop, driven by `now` (wall time)."""
+        beat = self._update_beat(now)
+
+        # Apply a pending fixed tempo change on the real Beat, exactly on its
+        # target Beat (never through the scheduling queue).
+        self._apply_pending_tempo(beat)
+
+        # Apply a pending meter change (Link only) at the start of its bar.
+        self._apply_pending_meter(beat, now)
+
+        # Drive the Link tempo from a tempo TimeVar (Link only).
+        self._run_tempo_driver(self._current_beat, now)
+
+        return self._current_beat
+
     def _timing_thread_loop(self):
         """
-        High-frequency thread for beat counting and Link synchronization.
-        Runs at ~10kHz for maximum timing precision.
+        Timing thread: updates the shared beat and applies pending tempo changes.
 
-        Responsibilities:
-        - Calculate elapsed time and update beat counter
-        - Synchronize with Ableton Link at each integer beat
-        - Handle BPM changes
-
-        This thread is completely independent from event scheduling.
+        The loop only calls `_timing_tick(now)` so the same logic can be driven
+        with a fake time in tests. The timestamping precision no longer depends
+        on this thread's frequency (see `_scheduling_tick`), 1 ms is enough.
         """
-        last_beat_sync = -1
         self._timing_thread_active = True
 
         try:
             while self.ticking:
-                now = time.time()
-
-                # Update current beat (thread-safe)
-                beat = self._update_beat(now)
-
-                # === ABLETON LINK SYNC AT EACH BEAT ===
-                # Sync with Link at every integer beat (not periodically)
-                if self.link_enabled and self.link is not None:
-                    current_beat_int = int(beat)
-
-                    # Only sync once per beat (when we cross to a new integer beat)
-                    if current_beat_int > last_beat_sync:
-                        last_beat_sync = current_beat_int
-                        self._link_sync_at_beat(beat)
-
-                # High frequency for precision (0.00001 = 10kHz, not too high to avoid CPU saturation)
-                # Using a very small sleep keeps CPU usage minimal while maintaining timing precision
-                time.sleep(0.0001)  # 0.1ms = 10kHz
-
+                self._timing_tick(time.time())
+                time.sleep(0.001)  # 1 ms
         finally:
             self._timing_thread_active = False
 
+    def _scheduling_tick(self, now):
+        """Single iteration of the scheduling loop, driven by `now` (wall time)."""
+        # Get current beat from shared state (thread-safe read)
+        beat = self.get_beat()
+
+        # Notify beat callbacks at each integer beat (based on the real beat,
+        # not on the lookahead)
+        current_beat_int = int(beat)
+        if current_beat_int != self._last_callback_beat:
+            self._last_callback_beat = current_beat_int
+            if self._beat_callbacks:
+                self._notify_beat_callbacks(current_beat_int)
+
+        # Check if an event should trigger. The block is processed one
+        # Lookahead before its Beat, the comparison is made in time so it stays
+        # correct across tempo changes.
+        next_beat = self.scheduling_queue.next()
+        if next_beat < sys.maxsize and now >= self.time_at(next_beat) - self.lookahead:
+            self.current_block = self.scheduling_queue.pop()
+
+            if len(self.current_block):
+                self._execute_block(self.current_block, beat)
+
+    def _execute_block(self, block, beat):
+        """Executes a queue block inline (tests) or in a worker thread."""
+        if self.run_blocks_inline:
+            self.__run_block(block, beat)
+        else:
+            threading.Thread(
+                target=self.__run_block,
+                args=(block, beat)
+            ).start()
+
     def _scheduling_thread_loop(self):
         """
-        Normal-frequency thread for event scheduling and execution.
-        Polls the timing thread for current beat and checks queue.
+        Scheduling thread: checks the queue and executes the ready blocks.
 
-        Responsibilities:
-        - Poll current beat from TimingThread
-        - Check if events should trigger
-        - Spawn worker threads for event blocks
-
-        This thread is completely independent from beat counting.
+        The loop only calls `_scheduling_tick(now)` so the same logic can be
+        driven with a fake time in tests.
         """
         self._scheduling_thread_active = True
 
         try:
             while self.ticking:
-                # Get current beat from shared state (thread-safe read)
-                beat = self.get_beat()
-
-                # Notify beat callbacks at each integer beat
-                current_beat_int = int(beat)
-                if current_beat_int != self._last_callback_beat:
-                    self._last_callback_beat = current_beat_int
-                    if self._beat_callbacks:
-                        self._notify_beat_callbacks(current_beat_int)
-
-                # Check if event should trigger
-                if self.scheduling_queue.after_next_event(beat):
-                    self.current_block = self.scheduling_queue.pop()
-
-                    # Spawn worker thread for block execution
-                    if len(self.current_block):
-                        threading.Thread(
-                            target=self.__run_block,
-                            args=(self.current_block, beat)
-                        ).start()
+                self._scheduling_tick(time.time())
 
                 # Normal polling frequency (configurable via CPU_USAGE)
                 if self.sleep_time > 0:
@@ -868,28 +1144,26 @@ class TempoClock(object):
         In the 2-thread architecture, beat counting is handled by TimingThread.
         This method now redirects to get_beat() which reads from the shared _current_beat.
 
-        If the clock is not ticking, it falls back to calculating the beat manually.
+        If the clock is not ticking, it falls back to the timeline.
         """
         if self.ticking:
             # Clock is running - get beat from TimingThread
             return self.get_beat()
         else:
-            # Clock is stopped - calculate manually (for offline use)
-            if isinstance(self.bpm, (int, float)):
-                self.beat = self.bpm_start_beat + self.get_elapsed_beats_from_last_bpm_change()
-            else:
-                now = self.get_time()
-                self.beat += (now - self.last_now_call) * (self.get_bpm() / 60)
-                self.last_now_call = now
-            return self.beat
+            # Clock is stopped - get the beat from the timeline (offline use)
+            return float(self._timeline.beat_at(time.time()))
 
     def now(self):
         """
         Returns the total elapsed time in beats.
 
-        In the 2-thread architecture, this retrieves the beat from TimingThread's shared state.
-        When the clock is not ticking, it falls back to manual calculation.
+        While a block is being executed, this returns the Beat of the block
+        (the beat the events are computed for), even though the block runs one
+        Lookahead before that Beat. Outside a block it returns the real Beat.
         """
+        eval_beat = getattr(self._eval, "beat", None)
+        if eval_beat is not None:
+            return float(eval_beat)
         if self.ticking:
             # Clock is running - get beat from thread-safe getter
             return float(self.get_beat())
@@ -903,8 +1177,29 @@ class TempoClock(object):
         return (n + 1) * beat + t 
 
     def osc_message_time(self):
-        """ Returns the true time that an osc message should be run i.e. now + latency, anticipated by scheduling_nudge """
-        return time.time() + self.latency - self.scheduling_nudge
+        """ Returns the time an immediate OSC message should be run (now + lookahead) """
+        return time.time() + self.lookahead
+
+    def _report_dropped_osc_message(self):
+        """Accounts for an OSC message dropped because its timestamp is past.
+
+        The warning is rate-limited (at most once every 5 seconds) so a slow
+        machine does not flood the log.
+        """
+        with self._beat_lock:
+            self._dropped_messages += 1
+            now = time.time()
+            if now - self._last_dropped_warning < 5.0:
+                return
+            dropped = self._dropped_messages
+            self._dropped_messages = 0
+            self._last_dropped_warning = now
+        logger.warning(
+            "%d OSC message(s) dropped because their timestamp was in the past. "
+            "Consider increasing Clock.lookahead or reducing a negative output "
+            "offset (Clock.midi_offset / Clock.audio_offset).",
+            dropped,
+        )
         
     def start(self):
         """
@@ -912,7 +1207,7 @@ class TempoClock(object):
 
         TimingThread (high-frequency ~10kHz):
         - Counts beats with maximum precision
-        - Synchronizes with Ableton Link at each beat
+        - Reads the Beat from the timeline (Ableton Link when enabled)
         - Completely independent from event scheduling
 
         SchedulingThread (normal-frequency ~1kHz):
@@ -982,61 +1277,38 @@ class TempoClock(object):
             This means the clock can still 'tick' while a large number of
             events are activated  """
 
-        # Set the time to "activate" messages on with consistent latency
-        # Using absolute time + latency prevents accumulation of timing errors
-        # that occur when trying to compensate for late block triggering
+        # The Sounding time of the block comes from the beat grid, never from
+        # the moment Python happens to process it. Output offsets are applied
+        # later by the SuperCollider server manager.
+        block.time = self.time_at(block.beat)
 
-        now_real_time = time.time()
-        block.time = now_real_time + self.latency - self.scheduling_nudge
-
-        # Log block execution timing
         if self.debugging:
-            print(f"[Block] Beat:{block.beat:.3f} | Now:{beat:.3f} | "
-                  f"BlockTime:{block.time:.6f} (now={now_real_time:.6f} + latency={self.latency:.3f}s "
-                  f"- nudge={self.scheduling_nudge:.3f}s)")
+            logger.debug(
+                "[Block] beat=%.3f real_beat=%.3f sounding_time=%.6f now=%.6f",
+                block.beat, beat, block.time, time.time()
+            )
 
-        # Log OSC timing for Link sync debug
-        if self.debugging and self.link_enabled:
-            scheduled_time = block.time
-            actual_time = now_real_time
-            latency_diff = scheduled_time - actual_time
-            beat_diff = beat - block.beat
-
-            if self.link:
-                session = self.link.captureSessionState()
-                link_time_micros = self.link.clock().micros()
-
-                # Beat actuel de Link
-                link_beat_now = self._get_link_beat(session, link_time_micros)
-
-                # Beat théorique de Link au moment où l'OSC sera envoyé (block.time)
-                # Convertir scheduled_time (secondes) en microsecondes Link
-                scheduled_time_micros = int(scheduled_time * 1_000_000)
-                link_beat_theoretical = self._get_link_beat(session, scheduled_time_micros)
-
-                link_drift_now = link_beat_now - beat
-                link_drift_theoretical = link_beat_theoretical - block.beat
-
-                print(f"[OSC Send] Target beat:{block.beat:.3f} | Actual beat:{beat:.3f} | "
-                      f"Diff:{beat_diff:+.3f} | Latency:{latency_diff:.3f}s")
-                print(f"           Link NOW: {link_beat_now:.3f} (drift:{link_drift_now:+.3f}) | "
-                      f"Link THEORETICAL @OSC: {link_beat_theoretical:.3f} (drift:{link_drift_theoretical:+.3f})")
-
-        for item in block:
-            # The item might get called by another item in the queue block
-            output = None
-            if item.called is False:
-                try:
-                    output = item.__call__()
-                except SystemExit:
-                    sys.exit()
-                except:
-                    print(error_stack())
-                # TODO: Get OSC message from the call, and add to list?
-        # Send all the message to supercollider together
-        block.send_osc_messages()
-        # Store the osc messages -- future idea
-        # self.history.add(block.beat, block.osc_messages)
+        # While the block runs, TimeVars, player counters, ... must see the
+        # Beat the block is computed for (not the real, slightly advanced beat)
+        self._eval.beat = block.beat
+        try:
+            for item in block:
+                # The item might get called by another item in the queue block
+                output = None
+                if item.called is False:
+                    try:
+                        output = item.__call__()
+                    except SystemExit:
+                        sys.exit()
+                    except:
+                        print(error_stack())
+                    # TODO: Get OSC message from the call, and add to list?
+            # Send all the message to supercollider together
+            block.send_osc_messages()
+            # Store the osc messages -- future idea
+            # self.history.add(block.beat, block.osc_messages)
+        finally:
+            self._eval.beat = None
 
         return
 
@@ -1135,7 +1407,8 @@ class TempoClock(object):
     def next_bar(self):
         """ Returns the beat value for the start of the next bar """
         beat = self.now()
-        return beat + (self.meter[0] - (beat % self.meter[0]))
+        bar_length = self.bar_length()
+        return beat + (bar_length - (beat % bar_length))
 
     def next_event(self):
         """ Returns the beat index for the next event to be called """
@@ -1207,6 +1480,7 @@ class TempoClock(object):
     def shift(self, n):
         """ Offset the clock time """
         self.beat += n
+        self._timeline.request_beat(self.now() + n, time.time())
         return
 
     def _kill_all_playing(self):
